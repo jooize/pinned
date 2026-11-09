@@ -2428,7 +2428,7 @@ sgit() {
 # record must keep the bytes that were approved.
 #
 # print_repo_row is the `repo:` row every repo screen opens with: the full
-# path, last on the row, its folder name in the subject color. Both parts
+# path, last on the row, its directory name in the subject color. Both parts
 # are escaped -- a directory name is bytes anyone could have chosen.
 print_repo_row() { # <label-SGR>
   local rd rn
@@ -8135,7 +8135,7 @@ do_sign() {
 #
 #   (default)       an index for people: a repos section (live state, short
 #                   hash, name) and a files section grouped under their
-#                   folders, then the counts and the review line for repos
+#                   directories, then the counts and the review line for repos
 #                   past their pin
 #   --format json   the stable interface for programs (LIST_JSON below)
 #
@@ -8415,7 +8415,7 @@ list_order() { # count  array-name
 }
 
 # The default view, from the arrays list_walk filled: repos, files grouped
-# under their folders, counts, and the review line. Each row reads in the
+# under their directories, counts, and the review line. Each row reads in the
 # order a reader scans it -- the live state first, as the counts line's word
 # for it (current, changed, gone, broken) padded to the widest word the
 # section shows, then a repo's short hash, and the name LAST, never padded:
@@ -8430,7 +8430,7 @@ list_order() { # count  array-name
 list_short() {
   local i j n vw b name top rel dirs tops k nm w
   local -a rw=() fw=()
-  local n_ok=0 n_part=0 n_gone=0 n_bad=0 past="" sep="" word
+  local n_ok=0 n_part=0 n_gone=0 n_bad=0 past="" sep="" word dword
   local -a names=() tdirs=() ro=() fo=()
   while IFS= read -r i; do ro[${#ro[@]}]="$i"; done < <(list_order "$RP_N" RP_DISP)
   while IFS= read -r i; do fo[${#fo[@]}]="$i"; done < <(list_order "$FP_N" FP_DISP)
@@ -8442,8 +8442,8 @@ list_short() {
   done
 
   if [ "$RP_N" -gt 0 ]; then
-    # A repo is named by its folder; two repos sharing one name get their
-    # parent folder too.
+    # A repo is named by its directory; two repos sharing one name get their
+    # parent directory too.
     vw=0
     for (( i = 0; i < RP_N; i++ )); do
       b="${RP_DISP[$i]##*/}"
@@ -8473,9 +8473,10 @@ list_short() {
   fi
 
   if [ "$FP_N" -gt 0 ]; then
-    # Folders: each file's own folder, folded into any listed folder above
-    # it, so ~/p/.claude-lane and ~/p/.claude/settings.local.json read as
-    # one project rather than two folders.
+    # Directories: each file's own directory, folded into any listed
+    # directory above it, so ~/p/.claude-lane and
+    # ~/p/.claude/settings.local.json read as one project rather than two
+    # directories.
     dirs=""
     for (( i = 0; i < FP_N; i++ )); do
       dirs="$dirs${FP_DISP[$i]%/*}$NL"
@@ -8490,8 +8491,10 @@ list_short() {
       [ "$k" -eq 1 ] || tdirs[${#tdirs[@]}]="$top"
     done < <(printf '%s' "$dirs" | LC_ALL=C sort -f | uniq)
     [ -z "$sep" ] || printf '\n'
-    printf '%sfiles%s  %s%d in %d folder%s%s\n' "$C_B" "$C_OFF" "$C_DIM" "$FP_N" \
-      "${#tdirs[@]}" "$(plural_s "${#tdirs[@]}")" "$C_OFF"
+    dword=directories
+    [ "${#tdirs[@]}" != 1 ] || dword=directory
+    printf '%sfiles%s  %s%d in %d %s%s\n' "$C_B" "$C_OFF" "$C_DIM" "$FP_N" \
+      "${#tdirs[@]}" "$dword" "$C_OFF"
     vw=0
     for (( i = 0; i < FP_N; i++ )); do
       list_word w "${FP_CLASS[$i]}"; fw[$i]="$w"

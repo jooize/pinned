@@ -1501,13 +1501,13 @@ run_pinned list -v
 assert_exit "$RC" 1 "list has no -v view"
 assert_contains "$OUT" "unknown list option: -v" "and the refusal names the option"
 
-# The default view: an index, files grouped under their folder. A folder
-# below another listed folder folds into it, so $SUB/l heads all four.
+# The default view: an index, files grouped under their directory. A directory
+# below another listed directory folds into it, so $SUB/l heads all four.
 run_pinned list --under "$SUB/l"
 assert_exit "$RC" 0 "list exits 0"
-assert_contains "$OUT" "files  4 in 1 folder" "the files section counts its pins and folders"
-assert_eq "$(grep -cxF "  $SUB/l" "$OUT" || true)" 1 "the folder heads its files on a line of its own"
-assert_contains "$OUT" "    ✓ current  sub/plain.txt" "a file row reads its state first, then its name relative to its folder"
+assert_contains "$OUT" "files  4 in 1 directory" "the files section counts its pins and directories"
+assert_eq "$(grep -cxF "  $SUB/l" "$OUT" || true)" 1 "the directory heads its files on a line of its own"
+assert_contains "$OUT" "    ✓ current  sub/plain.txt" "a file row reads its state first, then its name relative to its directory"
 assert_eq "$(grep -c ' $' "$OUT" || true)" 0 "no row ends in padding: the name is last and never padded"
 assert_eq "$(grep -cE '^ {5,}[^ ]' "$OUT" || true)" 0 "a current row gets no reason line"
 assert_contains "$OUT" "4 current" "the counts line tallies the live states"
@@ -1753,7 +1753,7 @@ y
 
   run_pinned list --repos
   assert_contains "$OUT" "repos  " "the default view heads a repos section"
-  assert_contains "$OUT" "${REPO_FIX##*/}" "and names the repo by its folder"
+  assert_contains "$OUT" "${REPO_FIX##*/}" "and names the repo by its directory"
   # THE ROW GRAMMAR: the state's word first, padded to the widest word in
   # the section, then the short hash, and the name LAST, never padded. What
   # the word leaves out goes on the line under the row, where the hash starts.
