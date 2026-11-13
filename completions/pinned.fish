@@ -96,6 +96,7 @@ complete -c pinned -n '__pinned_action_is verify' -l frozen -r -F -d 'Verify thi
 complete -c pinned -n '__pinned_action_is verify' -l baseline -r -F -d 'Your own witness for the ignored-key comparison'
 complete -c pinned -n '__pinned_action_is show' -s a -l algo -x -a "$algos" -d 'Hash algorithm'
 complete -c pinned -n '__pinned_action_is show' -s l -l length -x -d 'Output length in bits (blake3 only)'
+complete -c pinned -n '__pinned_action_is diff' -l format -x -a 'text json' -d 'Output format'
 
 # --- rev, words, sign ---------------------------------------------------------
 complete -c pinned -n '__pinned_action_is rev' -a '(__fish_complete_directories)'

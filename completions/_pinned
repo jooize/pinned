@@ -118,6 +118,7 @@ _pinned() {
           ;;
         diff)
           _arguments \
+            '--format[output format]:format:(text json)' \
             '1:old file:_files' \
             '2:new file:_files' && ret=0
           ;;

@@ -161,11 +161,13 @@ the nix module; a manual install copies it onto `fish_complete_path` / `fpath`.
                                       file is one read, shown and hashed;
                                       a repo is the tree at its pin, from
                                       the object store
-    pinned diff <old> <new>           the change from one file to another,
+    pinned diff [--format text|json] [--] <old> <new>
+                                      the change from one file to another,
                                       shown exactly as review --file shows
                                       a file's change (rows, gate, escapes,
-                                      colors, pager, closing rule); reads
-                                      the two files and nothing else
+                                      colors, pager, closing rule), json
+                                      for programs; reads the two files
+                                      and nothing else
     pinned list [--repos|--files] [--stale] [--under <dir>]
                 [--format text|json]
                                       your pins and their live state:
@@ -524,6 +526,34 @@ Approval history: `log show --predicate 'eventMessage CONTAINS "pinned:"'`
   one line when the two are byte-identical, and exits 2 with `skipped;
   nothing shown` when the gate is declined; a caller across a process
   seam prints no decline line of its own.
+- `pinned diff --format json <old> <new>` is the same change for a
+  program that draws its own view: one JSON document on stdout, never
+  colored, and nothing else there. It asks nothing, opens no pager, needs
+  no terminal and records nothing. It keeps the text form's refusals in
+  the same order (exit 1, nothing on stdout), refuses before reading
+  either file when jq is missing, and exits 0 whenever the document is
+  printed. Schema 1, every key always present:
+
+      {"schema": 1, "old": PATH, "new": PATH,
+       "result": "identical" | "changed" | "binary",
+       "crlf": BOOL, "added": N, "removed": N,
+       "lines": [{"sign": "-" | "+", "line": N, "text": S, "eol": BOOL}, ...]}
+
+  `old` and `new` are the paths as given, JSON-escaped and nothing more,
+  so a program that shows them escapes them itself. `result` is
+  `identical` for byte-equal files and `binary` when git calls the pair
+  binary; both have empty `lines` and zero counts. `crlf` is true exactly
+  when the text form states `CRLF line endings`, and the CR of each such
+  line is then not in its text. `lines` holds every removed and added
+  line, no context, in the order the diff prints them: `line` is 1-based,
+  in the old file for `-` and the new one for `+`; `eol` is false for a
+  last line with no line feed; `text` is the line without its sign and
+  line ending, escaped exactly as the text form escapes it (a hidden
+  character as `\u{HEX}`, an invalid byte as `\xHH`, a backslash that
+  would read as an escape as `\u{5C}`, a tab kept) and never styled, so
+  it can go to a terminal as is. `added` and `removed` count the entries
+  of `lines`. A path that is not valid UTF-8 cannot be represented byte
+  for byte in JSON (macOS volumes refuse such names).
 - Trust prerequisite: the interactive flow assumes your terminal and
   shell honestly relay what you type and see. Shell configuration is
   user-writable state -- a compromised config can alias `pinned`, fake

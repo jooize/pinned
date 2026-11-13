@@ -1035,7 +1035,7 @@ and
 belong to the file form and are refused here.
 .RE
 .TP
-.B diff \fIold\fP \fInew\fP
+.B diff [\-\-format text|json] [\-\-] \fIold\fP \fInew\fP
 The change from one file to another, shown exactly as
 .B review \-\-file
 shows a file's change against its baseline: the same
@@ -1068,6 +1068,66 @@ Declining the gate prints
 .B skipped; nothing shown
 and exits 2; a caller across a process seam prints no decline line of
 its own.
+.PP
+.B \-\-format text
+is that display, and the default.
+.B \-\-format json
+is the same change for a program that draws its own view: one JSON
+document on stdout and nothing else there, never colored.
+It asks nothing, opens no pager, never reads the terminal and records
+nothing.
+It keeps every refusal above, in the same order, each with nothing on
+stdout; a missing jq refuses before either file is read.
+It exits 0 whenever the document is printed (identical, changed or
+binary) and 1 on any refusal; it has no exit 2, since nothing is gated.
+The document is schema 1, every key always present:
+.IP
+.EX
+{"schema": 1, "old": PATH, "new": PATH,
+ "result": "identical" | "changed" | "binary",
+ "crlf": BOOL, "added": N, "removed": N,
+ "lines": [{"sign": "\-" | "+", "line": N, "text": S, "eol": BOOL}, ...]}
+.EE
+.PP
+.B old
+and
+.B new
+are the paths as given, JSON\-escaped and nothing more, so a program that
+shows them escapes them itself.
+.B result
+is
+.B identical
+for byte\-equal files and
+.B binary
+when git calls the pair binary; both have an empty
+.B lines
+and zero counts.
+.B crlf
+is true exactly when the text form states
+.BR "CRLF line endings" ,
+and the CR of each such line is then not in its text.
+.B lines
+holds every removed and added line, without context, in the order the
+diff prints them:
+.B line
+is 1\-based, in the old file for
+.B \-
+and the new one for
+.BR + ;
+.B eol
+is false for a last line with no line feed;
+.B text
+is the line without its sign and line ending, escaped exactly as the
+text form escapes it (see
+.BR "Third-party text" ;
+a tab is kept) and never styled, so it can go to a terminal as is.
+.B added
+and
+.B removed
+count the entries of
+.BR lines .
+A path that is not valid UTF\-8 cannot be represented byte for byte in
+JSON (macOS volumes refuse such names).
 .RE
 .TP
 .B list [\-\-repos|\-\-files] [\-\-stale] [\-\-under \fIdir\fP] [\-\-format text|json]

@@ -399,8 +399,10 @@ usage: pinned <action> [args]
   ignorable add|remove|list ...  (sudo) ignorable-JSON-key grants
   status <repo|file>             record vs live state
   show <file|repo> [options]     trusted re-display; files get hash + wrapper
-  diff <old> <new>               the change from one file to another, shown as review
-                                 shows it; reads the two files and nothing else
+  diff [--format text|json] [--] <old> <new>
+                                 the change from one file to another, shown as review
+                                 shows it (json: for programs); reads the two files
+                                 and nothing else
   list [--repos|--files] [--stale] [--under <dir>] [--format text|json]
                                  your pins and their live state
   slot [--] <path>               print the slot directory for a path
@@ -769,6 +771,20 @@ page() {
 #          hunk, where git's own extended headers sit. Header, hunk header
 #          and marker lines are git's single-line fields: a tab there stays
 #          escaped.
+#   json   the same diff of ONE file pair, read by the same classification,
+#          as records for a program (diff_json): a first line `<result>
+#          <crlf>` (changed or binary, then 1 or 0), then one line per
+#          removed or added line, `<sign> <line> <eol> <text>`. The line
+#          number counts from its hunk header, in the old file for - and the
+#          new one for +; eol is 0 when a backslash marker follows; text is
+#          the content line escaped exactly as diff mode escapes it, CRLF
+#          rule included, without its sign and its line feed. Escaped text
+#          holds no control byte but a tab and no invalid UTF-8, so the line
+#          feed ends each record and the first three spaces split its
+#          fields. A stream that is not one well-formed file pair (no
+#          section or more than one, an unknown header line, a hunk header
+#          without counts or a hunk cut short, both hunks and a binary line,
+#          or neither) exits 1 with nothing printed.
 #
 # ONE ESCAPER, UNTRUSTED_PL, and every display of third-party text goes
 # through it: untrusted_var for one value in a row (field), untrusted_render
@@ -797,8 +813,8 @@ page() {
 # Splitting at each LF is safe for UTF-8: LF never occurs inside a multibyte
 # sequence. Every byte value is matched by exactly one branch of the
 # substitution, so nothing passes through unexamined. argv: the mode (field,
-# doc, diff), then $o and $c, which wrap each hidden escape (empty means the
-# escape text alone; a kept escape is never wrapped). Doc mode writes one
+# doc, diff, json), then $o and $c, which wrap each hidden escape (empty
+# means the escape text alone; a kept escape is never wrapped). Doc mode writes one
 # byte before the text, C when the CRLF rule held and - when it did not.
 # Perl source: perl expands it, not the shell.
 # shellcheck disable=SC2016
@@ -857,11 +873,12 @@ UNTRUSTED_PL='
     close STDOUT or exit 1;
     exit 0;
   }
-  exit 2 unless $mode eq "diff";
+  exit 2 unless $mode eq "diff" || $mode eq "json";
   # Classify each line the way color_diff does, by the hunk counts and not by
   # prefix alone: h header, @ hunk header, c content, m a backslash marker.
-  # A file (a section) starts at each run of header lines.
-  my (@k, @sec, %crlf, %lf, %bad, %first);
+  # A file (a section) starts at each run of header lines. @at keeps each
+  # counted hunk header: its two start lines, the line numbers of json mode.
+  my (@k, @sec, @at, %crlf, %lf, %bad, %first);
   my ($hunk, $known, $ro, $rn, $n) = (0, 0, 0, 0, 0);
   for my $i (0 .. $#l) {
     my $t = $l[$i];
@@ -880,8 +897,9 @@ UNTRUSTED_PL='
     if (!defined $kind) {
       if ($t =~ /^@@ -/) {
         $kind = "@"; $known = 0;
-        if ($t =~ /^@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@/) {
-          $ro = defined $1 ? $1 : 1; $rn = defined $2 ? $2 : 1; $known = 1;
+        if ($t =~ /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/) {
+          $ro = defined $2 ? $2 : 1; $rn = defined $4 ? $4 : 1; $known = 1;
+          $at[$i] = [$1 + 0, $3 + 0];
         }
         $hunk = (!$known || $ro > 0 || $rn > 0) ? 1 : 0;
       } elsif ($ch eq "\\") { $kind = "m"; }
@@ -901,6 +919,42 @@ UNTRUSTED_PL='
     $bad{$sec[$i]}++ unless $l[$i] =~ /\r\n\z/;
   }
   $crlf{$_} = 1 for grep { !$bad{$_} } keys %lf;
+  # json: the records of the one section, built whole before any is printed,
+  # so a stream that turns out malformed prints nothing. The text of a
+  # record is what the loop below would print for that line, less its sign
+  # and its line feed, so the two forms cannot escape a line differently.
+  if ($mode eq "json") {
+    exit 1 if $n != 1 || $hunk;
+    my ($bin, $hunks, $no, $nn, $out) = (0, 0, 0, 0, "");
+    for my $i (0 .. $#l) {
+      my $t = $l[$i];
+      $t =~ s/\n\z//;
+      if ($k[$i] eq "h") {
+        if ($t =~ /\ABinary files /) { $bin = 1; }
+        elsif ($t !~ /\A(?:--- |\+\+\+ )/) { exit 1; }
+      } elsif ($k[$i] eq "@") {
+        exit 1 unless defined $at[$i];
+        ($no, $nn) = @{$at[$i]};
+        $hunks++;
+      } elsif ($k[$i] eq "c") {
+        my $ch = substr($t, 0, 1);
+        if ($ch eq "-" || $ch eq "+") {
+          my $l = $l[$i];
+          $l =~ s/\r\n\z/\n/ if $real[$i] && $crlf{1};
+          my $e = line($l, 1);
+          $e =~ s/\n\z//;
+          $out .= join(" ", $ch, $ch eq "-" ? $no : $nn, $real[$i] ? 1 : 0, substr($e, 1)) . "\n";
+        }
+        $no++ unless $ch eq "+";
+        $nn++ unless $ch eq "-";
+      }
+    }
+    exit 1 unless $bin xor $hunks;
+    print(($bin ? "binary" : "changed") . " " . ($crlf{1} && defined $first{1} ? 1 : 0) . "\n" . $out)
+      or exit 1;
+    close STDOUT or exit 1;
+    exit 0;
+  }
   for my $i (0 .. $#l) {
     print "CRLF line endings\n" or exit 1
       if $crlf{$sec[$i]} && defined $first{$sec[$i]} && $first{$sec[$i]} == $i;
@@ -8953,12 +9007,107 @@ do_show_repo() {
 
 # ---- diff ------------------------------------------------------------------
 
+# `diff --format json`: the stable machine form, schema 1. One document,
+# never colored, every key always present:
+#   {"schema": 1, "old": PATH, "new": PATH, "result": RESULT, "crlf": BOOL,
+#    "added": N, "removed": N, "lines": [LINE, ...]}
+#   old, new  the two paths as given. They are the caller's own argv, so
+#             they are JSON-escaped and nothing more: a program that shows
+#             them escapes them itself
+#   result    "identical" (the two reads are byte-equal), "changed", or
+#             "binary" (git calls the pair binary); lines is empty and both
+#             counts are 0 for the first and the last
+#   crlf      true exactly when the text form states `CRLF line endings`;
+#             the CR of each such line is then not in its text
+#   added, removed
+#             the + and - entries of lines, counted from lines themselves
+#   lines     every removed and added line, in the order the diff prints
+#             them, no context: {"sign": "-"|"+", "line": N, "text": S,
+#             "eol": BOOL}. line is 1-based, in the old file for - and the
+#             new one for +. eol is false for a last line with no line
+#             feed. text is the line without its sign and line ending,
+#             escaped exactly as the text form escapes it (a hidden
+#             character as \u{HEX}, an invalid byte as \xHH, a backslash
+#             that would read as an escape as \u{5C}, a tab kept) and
+#             never styled, so a program can print it to a terminal as is
+# Paths are JSON strings, so a path that is not valid UTF-8 is not
+# represented byte for byte (macOS volumes refuse such names).
+#
+# jq reads the json mode of the escaper (UNTRUSTED_PL), whose framing it
+# checks rather than trusts: a record or a first line it does not know is
+# an error, never a guess. Splitting a record at every space and joining
+# the fields after the third gives the text back byte for byte.
+#
+# jq source: jq expands it, not the shell, and it holds no single quote.
+# shellcheck disable=SC2016
+DIFF_JSON='
+  def rec:
+    split(" ") as $f
+    | if ($f | length) < 4 or ($f[0] != "-" and $f[0] != "+")
+         or ($f[1] | length) == 0 or ($f[1] | explode | any(. < 48 or . > 57))
+         or ($f[2] != "0" and $f[2] != "1")
+      then error("unframed diff record") else . end
+    | {sign: $f[0], line: ($f[1] | tonumber), text: ($f[3:] | join(" ")),
+       eol: ($f[2] == "1")};
+  split("\n") as $r
+  | if ($r | length) < 2 or $r[-1] != "" then error("unframed diff stream") else . end
+  | ($r[0] | split(" ")) as $h
+  | ($r[1:-1] | map(rec)) as $lines
+  | if ($h | length) != 2 or ($h[1] != "0" and $h[1] != "1")
+       or (if $h[0] == "changed" then ($lines | length) == 0
+           elif $h[0] == "identical" or $h[0] == "binary"
+             then ($lines | length) > 0 or $h[1] == "1"
+           else true end)
+    then error("unframed diff header") else . end
+  | {schema: 1, old: $old, new: $new, result: $h[0], crlf: ($h[1] == "1"),
+     added: ($lines | map(select(.sign == "+")) | length),
+     removed: ($lines | map(select(.sign == "-")) | length),
+     lines: $lines}'
+
+# The json form's body, from the two frozen copies. Byte-equal copies are
+# "identical" without asking git (as the text form says so without a diff);
+# any other pair goes through the file diff's own engine, file_diff_git,
+# with its fail-closed status rule, and the escaper's json mode. Labels are
+# fixed words: the document names the paths itself, and nothing reads a
+# label here. Every stage lands in a file or a variable before a byte is
+# printed, so a failure of git, perl or jq refuses with stdout empty. The
+# raw diff never enters a shell variable, where bash would drop a NUL: it
+# streams from git into the escaper, and the records land in a file in the
+# workdir, as the text form's diff does.
+diff_json() { # <old> <new> <old-frozen> <new-frozen>
+  local recs doc
+  [ -n "$workdir" ] || workdir="$(mktemp -d)"
+  FREEZE_N=$((FREEZE_N + 1))
+  recs="$workdir/diff.$FREEZE_N"
+  if cmp -s -- "$3" "$4"; then
+    printf 'identical 0\n' >"$recs"
+  else
+    (set +e
+      file_diff_git "$3" "$4" old new | untrusted_pl json >"$recs"
+      _dj_st=("${PIPESTATUS[@]}")
+      [ "${_dj_st[0]}" -eq 0 ] && [ "${_dj_st[1]}" -eq 0 ]) || {
+      refused "cannot diff the two files"
+      exit 1
+    }
+  fi
+  doc="$(jq -MRs --arg old "$1" --arg new "$2" "$DIFF_JSON" <"$recs")" || {
+    refused "cannot write the diff as JSON"
+    exit 1
+  }
+  printf '%s\n' "$doc"
+}
+
 # The change from one file to another, shown exactly as review --file shows
 # a file's change against its baseline -- the same capture, rows, gate,
 # escaper, colorizer, pager and closing rule (the file diff above) -- for a
 # caller that needs a trustworthy display of two files it already holds: a
 # deployer showing an installed copy against a staged one, say, without a
-# copy of this display of its own.
+# copy of this display of its own. Two forms, from the same two reads:
+#
+#   --format text   (the default) that display, for a person
+#   --format json   the changed lines as one document for a program that
+#                   draws its own view (DIFF_JSON above): no rows, no
+#                   gate, no pager, no terminal at all
 #
 # IT TOUCHES NOTHING BUT THE TWO FILES. No sudo, no record, no slot, no
 # policy, no audit log: it is not in the self-elevation list, it calls
@@ -8971,14 +9120,20 @@ do_show_repo() {
 # cannot be read, or a diff that cannot be made refuses with nothing shown,
 # the path last. A path holding a line feed refuses too: it heads the diff
 # as its label, and a line feed there would let the path's own text pose as
-# diff structure. Exit 0 shown (or identical), 2 declined at the gate, 1
-# refused.
+# diff structure. The json form keeps every one of these refusals, so the
+# two forms accept the same pairs. Exit 0 shown (or identical, or the
+# document printed), 2 declined at the gate (text only: json gates
+# nothing), 1 refused.
 do_diff() {
-  local old="" new="" a want_paths=1 old_fro new_fro p gone
-  for a in "$@"; do
+  local old="" new="" a want_paths=1 old_fro new_fro p gone format=text
+  while [ $# -gt 0 ]; do
+    a="$1"; shift
     if [ "$want_paths" -eq 1 ]; then
       case "$a" in
         --) want_paths=2; continue ;;
+        --format)
+          [ $# -ge 1 ] || { echo "--format needs a name: text or json" >&2; exit 1; }
+          format="$1"; shift; continue ;;
         -?*) say_err "unknown option: " "$a"; usage ;;
       esac
     fi
@@ -8986,6 +9141,13 @@ do_diff() {
     elif [ -z "$new" ]; then new="$a"
     else echo "diff takes two files" >&2; usage; fi
   done
+  # The format is settled before either file is read, so a missing jq
+  # costs no read.
+  case "$format" in
+    text) ;;
+    json) require_jq "diff --format json" || exit 1 ;;
+    *) say_err "unknown diff format (text or json): " "$format"; exit 1 ;;
+  esac
   [ -n "$old" ] && [ -n "$new" ] || usage
 
   # Both paths are checked before either is read, so a refusal shows
@@ -9008,6 +9170,10 @@ do_diff() {
   freeze_file "$new" 2>/dev/null || { refused "cannot read: " "$new"; exit 1; }
   new_fro="$FROZEN_COPY"
 
+  if [ "$format" = json ]; then
+    diff_json "$old" "$new" "$old_fro" "$new_fro"
+    return 0
+  fi
   if cmp -s -- "$old_fro" "$new_fro"; then
     echo "the two files are byte-identical; there is no diff to show"
     return 0

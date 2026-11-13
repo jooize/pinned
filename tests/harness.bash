@@ -6338,6 +6338,204 @@ assert_missing "$OUT" "sudo" "and no sudo line is shown"
 assert_contains "$OUT" "--- end of diff: +3 -2 ---" "the whole diff is shown"
 
 # ---------------------------------------------------------------------------
+say "S28b: diff --format json hands a program the same change"
+# The same two reads, the same engine (file_diff_git) and the same escaper,
+# written as one JSON document for a program that draws its own view: no
+# rows, no gate, no pager, no terminal. Every run here has stdin from
+# /dev/null and keeps stdout apart from stderr, because the contract is
+# about stdout: the document is all of it, and a refusal leaves it empty.
+# The stub reads every gate answer from stdin, so a json run that reached a
+# gate would read end of input there and decline with exit 2.
+if command -v jq >/dev/null 2>&1; then
+  run_diff_json() { # args... -- stdout in $OUT, stderr in $ERRF
+    RC=0
+    "$STUB" diff "$@" </dev/null >"$OUT" 2>"$ERRF" || RC=$?
+  }
+  # A refusal: exit 1 and not one byte on stdout.
+  diff_json_refuses() { # label args...
+    local label="$1"
+    shift
+    run_diff_json "$@"
+    assert_exit "$RC" 1 "$label refuses"
+    if [ -s "$OUT" ]; then
+      fail "$label leaves stdout empty" "stdout: $(head -c 200 "$OUT")"
+    else
+      ok "$label leaves stdout empty"
+    fi
+  }
+
+  run_diff_json --format json "$DD/old" "$DD/new"
+  assert_exit "$RC" 0 "a changed pair prints its document and exits 0, stdin from /dev/null"
+  assert_eq "$(cat "$ERRF")" "" "with nothing on stderr"
+  if jq -e . "$OUT" >/dev/null 2>&1; then ok "stdout is valid JSON (jq -e)"; else fail "stdout is valid JSON (jq -e)"; fi
+  assert_eq "$(jq -s length "$OUT")" 1 "and one document"
+  assert_eq "$(jq -c keys_unsorted "$OUT")" '["schema","old","new","result","crlf","added","removed","lines"]' \
+    "every key of schema 1, in the documented order"
+  assert_eq "$(jq -r '[.schema, .old, .new, .result, .crlf, .added, .removed] | map(tostring) | join(" ")' "$OUT")" \
+    "1 $DD/old $DD/new changed false 3 2" "the paths as given, the result, and the text form's +3 -2"
+  assert_eq "$(jq -r '[.lines[] | .sign + (.line | tostring)] | join(" ")' "$OUT")" "-2 -3 +2 +3 +4" \
+    "removed lines numbered in the old file, added ones in the new, in the diff's order"
+  assert_eq "$(jq -c '[.lines[] | keys_unsorted] | unique' "$OUT")" '[["sign","line","text","eol"]]' \
+    "every line carries sign, line, text and eol"
+  assert_eq "$(jq -r '.lines[2].text' "$OUT")" $'\tindented more' "a tab is kept as a tab"
+  assert_missing "$OUT" "${BS}u{9}" "and never escaped"
+  assert_eq "$(jq -r '.lines[3].text' "$OUT")" "zero${BS}u{200B}width${BS}xFF" \
+    "a hidden character and an invalid byte are the text form's escapes"
+  assert_missing "$OUT" "$ZW" "the hidden character never raw"
+  assert_missing "$OUT" $'\033' "and no color anywhere"
+  # Each line's sign and text is a whole line of the text form's escaped
+  # diff: the two forms cannot escape a line differently.
+  run_probe eval 'file_diff_git "'"$DD"'/old" "'"$DD"'/new" old new | untrusted_pl diff'
+  printf '%s\n' "$POUT" > "$FIX/dj-text"
+  jq -r '.lines[] | .sign + .text' "$OUT" > "$FIX/dj-json"
+  assert_eq "$(awk 'NR == FNR { t[$0] = 1; next } !($0 in t)' "$FIX/dj-text" "$FIX/dj-json")" "" \
+    "each line is a line of the text form's escaped diff, sign and all"
+
+  run_diff_json --format json -- "$DD/old" "$DD/new"
+  assert_exit "$RC" 0 "operands after -- are taken as paths"
+
+  # The counts come from the classified lines, so a removed line that
+  # starts with `-- ` (the diff prints `--- `) is a removed line.
+  printf 'keep\n-- dashes\n' > "$DD/dash-old"
+  printf 'keep\n' > "$DD/dash-new"
+  run_diff_json --format json "$DD/dash-old" "$DD/dash-new"
+  assert_eq "$(jq -c '[.added, .removed, .lines]' "$OUT")" '[0,1,[{"sign":"-","line":2,"text":"-- dashes","eol":true}]]' \
+    "a removed line that reads like a header is counted and kept as a line"
+
+  run_diff_json --format json "$DD/old" "$DD/old"
+  assert_exit "$RC" 0 "two identical files exit 0"
+  assert_eq "$(jq -c '[.result, .crlf, .added, .removed, .lines]' "$OUT")" '["identical",false,0,0,[]]' \
+    "as identical, with no lines and zero counts"
+
+  run_diff_json --format json "$DD/bin-old" "$DD/bin-new"
+  assert_exit "$RC" 0 "a binary pair exits 0"
+  assert_eq "$(jq -c '[.result, .crlf, .added, .removed, .lines]' "$OUT")" '["binary",false,0,0,[]]' \
+    "as binary, with no lines and zero counts"
+
+  # THE SECURITY PROPERTY: text is safe to print as is. A program decodes the
+  # JSON and prints text, so the check that matters is on the DECODED text:
+  # JSON would carry a raw ESC as \u001b and still decode back to it.
+  printf 'plain\n' > "$DD/hid-old"
+  printf 'e\033[31m1 \342\200\256rtl z%sw \377 \\u{41}\n' "$ZW" > "$DD/hid-new"
+  run_diff_json --format json "$DD/hid-old" "$DD/hid-new"
+  assert_exit "$RC" 0 "a line of hidden characters is written"
+  assert_eq "$(jq -r '.lines[] | select(.sign == "+") | .text' "$OUT")" \
+    "e${BS}u{1B}[31m1 ${BS}u{202E}rtl z${BS}u{200B}w ${BS}xFF ${BS}u{5C}u{41}" \
+    "ESC, a bidi override, a zero-width space, an invalid byte and a literal escape all show escaped"
+  assert_missing "$OUT" $'\033' "no raw ESC byte anywhere in stdout"
+  assert_missing "$OUT" "$(printf '\342\200\256')" "no raw bidi override"
+  assert_missing "$OUT" "$ZW" "no raw zero-width space"
+  jq -r '.lines[].text' "$OUT" > "$FIX/dj-decoded"
+  assert_missing "$FIX/dj-decoded" $'\033' "and no ESC in the text a program decodes and prints"
+  run_probe eval 'file_diff_git "'"$DD"'/hid-old" "'"$DD"'/hid-new" old new | untrusted_pl diff'
+  printf '%s\n' "$POUT" > "$FIX/dj-text"
+  jq -r '.lines[] | .sign + .text' "$OUT" > "$FIX/dj-json"
+  assert_eq "$(awk 'NR == FNR { t[$0] = 1; next } !($0 in t)' "$FIX/dj-text" "$FIX/dj-json")" "" \
+    "escaped exactly as the text form escapes the same lines"
+
+  printf 'a\nc\n' > "$DD/eol-old"
+  printf 'a\nb' > "$DD/eol-new"
+  run_diff_json --format json "$DD/eol-old" "$DD/eol-new"
+  assert_eq "$(jq -c '[.lines[] | [.sign, .line, .text, .eol]]' "$OUT")" '[["-",2,"c",true],["+",2,"b",false]]' \
+    "an added last line with no line feed has eol false"
+  run_diff_json --format json "$DD/eol-new" "$DD/eol-old"
+  assert_eq "$(jq -c '[.lines[] | [.sign, .line, .text, .eol]]' "$OUT")" '[["-",2,"b",false],["+",2,"c",true]]' \
+    "and so does a removed one"
+
+  run_diff_json --format json "$DD/crlf-old" "$DD/crlf-new"
+  assert_exit "$RC" 0 "a CRLF pair is written"
+  assert_eq "$(jq -c '[.crlf, [.lines[] | [.sign, .line, .text]]]' "$OUT")" '[true,[["-",2,"y"],["+",2,"z"]]]' \
+    "crlf is true where the text form states CRLF line endings, and text holds no CR"
+  assert_missing "$OUT" "${BS}u{D}" "no carriage return escaped at the line ends"
+  run_diff_json --format json "$DD/cr-old" "$DD/cr-new"
+  assert_eq "$(jq -c '[.crlf, [.lines[] | .text]]' "$OUT")" "[false,[\"a${BS}${BS}u{D}b\",\"a${BS}${BS}u{D}X\"]]" \
+    "a lone CR is no line ending: crlf false, the CR escaped where it is"
+
+  # The escaper's json mode on its own: one header line, then records, and
+  # nothing at all for a stream that is not one well-formed file pair.
+  printf -- '--- o\n+++ n\n@@ -3,2 +3,2 @@\n ctx\n-a\n+b\n' > "$FIX/dj-ok"
+  run_probe eval 'untrusted_pl json <"'"$FIX"'/dj-ok"'
+  assert_eq "$POUT" "changed 0"$'\n'"- 4 1 a"$'\n'"+ 4 1 b" \
+    "json mode: the result and crlf, then sign, line, eol and text"
+  printf '' > "$FIX/dj-bad-empty"
+  printf 'not a diff\n' > "$FIX/dj-bad-header"
+  printf -- '--- o\n+++ n\n@@ -1 +1 @@\n-a\n+b\n--- o\n+++ n\n@@ -1 +1 @@\n-a\n+b\n' > "$FIX/dj-bad-two"
+  printf -- '--- o\n+++ n\n@@ -1,3 +1,3 @@\n-a\n+b\n' > "$FIX/dj-bad-short"
+  printf -- '--- o\n+++ n\n@@ -x +y @@\n-a\n+b\n' > "$FIX/dj-bad-counts"
+  printf -- '--- o\n+++ n\nBinary files o and n differ\n@@ -1 +1 @@\n-a\n+b\n' > "$FIX/dj-bad-both"
+  for b in empty header two short counts both; do
+    run_probe eval 'untrusted_pl json <"'"$FIX"'/dj-bad-'"$b"'"'
+    assert_exit "$RC" 1 "json mode refuses a malformed stream ($b)"
+    assert_eq "$POUT" "" "and prints nothing ($b)"
+  done
+
+  diff_json_refuses "a missing file" --format json "$DD/old" "$DD/no-such"
+  assert_line "$ERRF" "✗ refused: no such file: $DD/no-such" "in the text form's words, the path last"
+  diff_json_refuses "a missing old file" --format json "$DD/no-such" "$DD"
+  assert_line "$ERRF" "✗ refused: no such file: $DD/no-such" "the old path is checked first, as in the text form"
+  diff_json_refuses "a directory" --format json "$DD" "$DD/new"
+  assert_line "$ERRF" "✗ refused: not a regular file: $DD" "as not a regular file"
+  diff_json_refuses "a path holding a line feed" --format json "$DD/old" "$DD/a
+b"
+  assert_contains "$ERRF" "✗ refused: a path holding a line feed cannot head a diff: $DD/a" \
+    "in the text form's words"
+  diff_json_refuses "an unknown format" --format yaml "$DD/old" "$DD/new"
+  assert_line "$ERRF" "unknown diff format (text or json): yaml" "naming the formats there are"
+  diff_json_refuses "--format with no name" "$DD/old" "$DD/new" --format
+  diff_json_refuses "an unknown option" --format json --color "$DD/old" "$DD/new"
+  assert_contains "$ERRF" "unknown option: --color" "naming the option"
+  diff_json_refuses "a third operand" --format json "$DD/old" "$DD/new" "$DD/old"
+  assert_contains "$ERRF" "diff takes two files" "as diff takes two files"
+
+  # No jq: the stub with its trusted PATH line pointed at a dir that holds
+  # git alone (the script asks for git before any verb runs) and no jq. The
+  # old file does not exist, so a refusal that names jq and not the file
+  # shows jq was asked for before any path was looked at.
+  NOJQ_GIT="$FIX/nojq-git-bin"
+  mkdir -p "$NOJQ_GIT"
+  ln -sf "$(PATH=/usr/bin:/bin:/usr/sbin:/sbin command -v git)" "$NOJQ_GIT/git"
+  sed "s#^export PATH=/usr/bin:/bin:/usr/sbin:/sbin\$#export PATH='$NOJQ_GIT'#" "$STUB" > "$FIX/nojq-stub"
+  chmod 755 "$FIX/nojq-stub"
+  RC=0
+  "$FIX/nojq-stub" diff --format json "$DD/no-such" "$DD/new" </dev/null >"$OUT" 2>"$ERRF" || RC=$?
+  assert_exit "$RC" 1 "no jq in the trusted PATH refuses the json form"
+  assert_contains "$ERRF" "no jq in the trusted PATH" "saying so"
+  assert_missing "$ERRF" "no such file" "before either file is read"
+  if [ -s "$OUT" ]; then fail "and leaves stdout empty" "stdout: $(head -c 200 "$OUT")"; else ok "and leaves stdout empty"; fi
+
+  # No terminal, no elevation, no record: the preview stub keeps the
+  # elevation gate live (sudo is exit 97 there) and its no-tty seam set,
+  # and the record tree is unreadable for the run.
+  chmod 000 "$PINNED_ROOT"
+  RC=0
+  PINNED_TEST_NOTTY=1 "$PREVIEW" diff --format json "$DD/old" "$DD/new" </dev/null >"$OUT" 2>"$ERRF" || RC=$?
+  chmod "$PR_MODE" "$PINNED_ROOT"
+  assert_exit "$RC" 0 "the json form runs with no tty, never through sudo, with the record tree unreadable"
+  assert_eq "$(jq -r .result "$OUT")" changed "and writes the whole document"
+  assert_eq "$(awk '/^diff_json\(\) \{/, /^}$/' "$SRC" | grep -c -e '/dev/tty' -e gate -e untrusted_page -e color_diff)" 0 \
+    "the json body names no terminal, gate, pager or colorizer"
+
+  # --format text is the display, unchanged: the same bytes as no flag.
+  ANS='
+'
+  run_pinned diff "$DD/old" "$DD/new"
+  cp "$OUT" "$FIX/dj-plain"
+  run_pinned diff --format text "$DD/old" "$DD/new"
+  assert_exit "$RC" 0 "--format text shows the change"
+  if cmp -s "$FIX/dj-plain" "$OUT"; then
+    ok "byte for byte the display with no --format"
+  else
+    fail "byte for byte the display with no --format" "$(diff "$FIX/dj-plain" "$OUT" | head -n 10)"
+  fi
+  ANS='n
+'
+  run_pinned diff --format text "$DD/old" "$DD/new"
+  assert_exit "$RC" 2 "and its gate still declines with exit 2"
+else
+  skip "S28b diff --format json cases" "no jq on the harness PATH"
+fi
+
+# ---------------------------------------------------------------------------
 say "S29: what survives -p is cleared first"
 # ---------------------------------------------------------------------------
 # Privileged mode still honors POSIXLY_CORRECT (posix mode) and BASH_COMPAT
