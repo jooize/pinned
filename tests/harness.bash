@@ -6558,6 +6558,92 @@ POUT="$(env POSIXLY_CORRECT=1 BASH_COMPAT=42 "$PROBE" eval \
 assert_exit "$RC" 0 "the library loads under POSIXLY_CORRECT and BASH_COMPAT"
 assert_eq "$POUT" $'vars:\n0' "posix mode off, no compat level, neither variable left for a child"
 
+# ---------------------------------------------------------------------------
+say "S30: temp files honor TMPDIR (pinned_mktemp)"
+# ---------------------------------------------------------------------------
+# macOS's mktemp ignores TMPDIR for a bare call and uses the per-user temp
+# folder, which a sandbox can close (Claude Code's Bash sandbox does), so
+# pinned passes its own template under TMPDIR. A REGRESSION case: a
+# sandboxed `verify --emit` failed with "mkdtemp failed on /var/folders/...". Driven
+# through the PROBE: real files in a fixture TMPDIR, then a stub mktemp first
+# on PATH that prints its argv, for each branch. EUID is read-only, so root
+# is a library copy whose EUID test reads 0, anchored like S3b's copy.
+TMPD="$FIX/tmpdir"
+mkdir -p "$TMPD"
+RC=0; POUT="$(TMPDIR="$TMPD" "$PROBE" pinned_mktemp 2>"$ERRF")" || RC=$?
+assert_exit "$RC" 0 "a temp file is made with TMPDIR set"
+case "$POUT" in
+  "$TMPD"/pinned.*) if [ -f "$POUT" ]; then ok "it is a file under TMPDIR"
+                    else fail "it is a file under TMPDIR" "not a file: $POUT"; fi ;;
+  *) fail "it is a file under TMPDIR" "got: '$POUT'" "want: $TMPD/pinned.*" ;;
+esac
+RC=0; POUT="$(TMPDIR="$TMPD/" "$PROBE" pinned_mktemp -d 2>"$ERRF")" || RC=$?
+assert_exit "$RC" 0 "a temp directory is made with TMPDIR set (trailing slash)"
+case "$POUT" in
+  "$TMPD"/pinned.*) if [ -d "$POUT" ]; then ok "it is a directory under TMPDIR, no doubled slash"
+                    else fail "it is a directory under TMPDIR, no doubled slash" "not a directory: $POUT"; fi ;;
+  *) fail "it is a directory under TMPDIR, no doubled slash" "got: '$POUT'" "want: $TMPD/pinned.*" ;;
+esac
+# Unset, the bare call stands and goes wherever the platform's mktemp
+# puts it: on macOS the per-user temp folder, which the sandbox closes.
+RC=0; POUT="$(env -u TMPDIR "$PROBE" pinned_mktemp 2>"$ERRF")" || RC=$?
+if [ "$RC" -eq 0 ] && [ -f "$POUT" ]; then
+  ok "a temp file is made with TMPDIR unset"
+  rm -f -- "$POUT"
+elif grep -q 'Operation not permitted' "$ERRF"; then
+  skip "a temp file is made with TMPDIR unset" "the sandbox closes the per-user temp folder; run sandbox-off"
+else
+  fail "a temp file is made with TMPDIR unset" "exit $RC, out '$POUT'" "$(cat "$ERRF")"
+fi
+
+MKT_STUB="$FIX/mktemp-stub"
+mkdir -p "$MKT_STUB"
+cat > "$MKT_STUB/mktemp" <<'EOF'
+#!/bin/sh
+printf 'mktemp'; for a in "$@"; do printf ' [%s]' "$a"; done; printf '\n'
+EOF
+chmod 755 "$MKT_STUB/mktemp"
+mkt_argv() { # probe env-assignment... -- [-d] after `--`; argv in $POUT
+  local probe="$1"; shift
+  local envs=()
+  while [ "$1" != "--" ]; do envs+=("$1"); shift; done
+  shift
+  RC=0
+  POUT="$(env ${envs[@]+"${envs[@]}"} MKT_STUB="$MKT_STUB" \
+    "$probe" eval "PATH=\"\$MKT_STUB:\$PATH\"; pinned_mktemp $*" 2>"$ERRF")" || RC=$?
+}
+mkt_argv "$PROBE" TMPDIR="$TMPD" --
+assert_eq "$POUT" "mktemp [$TMPD/pinned.XXXXXXXX]" "TMPDIR set: the template is under TMPDIR"
+mkt_argv "$PROBE" TMPDIR="$TMPD" -- -d
+assert_eq "$POUT" "mktemp [-d] [$TMPD/pinned.XXXXXXXX]" "TMPDIR set: -d comes before the template"
+mkt_argv "$PROBE" -u TMPDIR -- -d
+assert_eq "$POUT" "mktemp [-d]" "TMPDIR unset: the bare call"
+mkt_argv "$PROBE" TMPDIR= --
+assert_eq "$POUT" "mktemp" "TMPDIR empty: the bare call"
+
+ROOTLIB="$FIX/root-lib.bash"
+sed 's/^  if \[ -n "\$base" \] && \[ "\$EUID" -ne 0 \]; then$/  if [ -n "$base" ] \&\& [ 0 -ne 0 ]; then/' \
+  "$LIB" > "$ROOTLIB"
+grep -q '^  if \[ -n "\$base" \] && \[ 0 -ne 0 \]; then$' "$ROOTLIB" || {
+  bail "ROOT SED FAILED: pinned_mktemp's EUID test did not land in the library copy"
+}
+cat > "$FIX/root-probe" <<EOF
+#!$HARNESS_BASH
+set -euo pipefail
+fn="\$1"; shift
+args=("\$@")
+# shellcheck disable=SC1090
+. "$ROOTLIB" probe
+"\$fn" \${args[@]+"\${args[@]}"}
+EOF
+chmod 755 "$FIX/root-probe"
+mkt_argv "$FIX/root-probe" TMPDIR="$TMPD" -- -d
+assert_eq "$POUT" "mktemp [-d]" "as root, TMPDIR is ignored (the bare call)"
+
+# The helper is only worth something if every call site goes through it.
+assert_eq "$(grep -cE '\$\(mktemp( -d)?\)' "$SRC" || true)" 0 \
+  "no bare mktemp call is left in the source"
+
 
 # ---------------------------------------------------------------------------
 printf '1..%d\n' "$TESTS"

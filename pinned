@@ -2186,7 +2186,7 @@ sgit_diff() {
 # an explicit exit, not set -e, which a caller under `||` switches off
 # (approve_step_walk is one).
 sgit_diff_file() {
-  [ -n "$workdir" ] || workdir="$(mktemp -d)"
+  [ -n "$workdir" ] || workdir="$(pinned_mktemp -d)"
   FREEZE_N=$((FREEZE_N + 1))
   DIFF_FILE="$workdir/diff.$FREEZE_N"
   sgit_diff "$@" >"$DIFF_FILE" || exit 1
@@ -2342,7 +2342,7 @@ file_diff_git() { # <old-frozen> <new-frozen> <old-label> <new-label>
 # substitution, so that exit ends the process and not a subshell.
 file_diff_capture() { # <old-frozen> <new-frozen> <old-label> <new-label>
   local _fd_shape
-  [ -n "$workdir" ] || workdir="$(mktemp -d)"
+  [ -n "$workdir" ] || workdir="$(pinned_mktemp -d)"
   FREEZE_N=$((FREEZE_N + 1))
   FD_DIFF_FILE="$workdir/diff.$FREEZE_N"
   (set +e
@@ -3470,6 +3470,27 @@ canon_path() {
   printf '%s/%s\n' "${d%/}" "$tail"
 }
 
+# A new temp file, or with -d a directory; its path on stdout. Every call
+# that would be a bare mktemp comes here (a copy staged beside its target
+# names its own template). macOS's mktemp puts a bare call in the per-user
+# temp folder under /var/folders and ignores TMPDIR, and a sandbox can close
+# that folder while pointing TMPDIR at one it opens (Claude Code's Bash
+# sandbox does), so a bare call there fails. A template under TMPDIR makes
+# BSD and GNU mktemp land in the same place.
+# Root keeps the bare call. PROVISIONAL: a TMPDIR handed to a root process
+# can name a folder it does not own, where its temp files could be swapped;
+# sudo normally drops TMPDIR anyway, and Apple's default gives root its own
+# private per-user folder.
+pinned_mktemp() { # [-d]
+  local base="${TMPDIR:-}"
+  base="${base%/}"
+  if [ -n "$base" ] && [ "$EUID" -ne 0 ]; then
+    mktemp "$@" "$base/pinned.XXXXXXXX"
+  else
+    mktemp "$@"
+  fi
+}
+
 # Private scratch for frozen copies (and the diffs drawn from them, see
 # file_diff_capture); removed on exit. freeze_file is THE
 # single read of a subject file -- display, diff, hash and emit all
@@ -3482,7 +3503,7 @@ workdir="" FREEZE_N=0
 cleanup_workdir() { [ -z "$workdir" ] || rm -rf "$workdir"; }
 trap cleanup_workdir EXIT
 freeze_file() {
-  [ -n "$workdir" ] || workdir="$(mktemp -d)"
+  [ -n "$workdir" ] || workdir="$(pinned_mktemp -d)"
   FREEZE_N=$((FREEZE_N + 1))
   FROZEN_COPY="$workdir/frozen.$FREEZE_N"
   cat -- "$1" >"$FROZEN_COPY"
@@ -4279,7 +4300,7 @@ do_setup() {
   if [ -f "$sudoers_target" ] && grep -qF "$sudoers_line" "$sudoers_target"; then
     echo "sudoers digest current: $sudoers_target"
   else
-    tmp="$(mktemp)"
+    tmp="$(pinned_mktemp)"
     printf '%s\n' "$sudoers_line" >"$tmp"
     if visudo -c -f "$tmp" >/dev/null 2>&1; then
       install -m 440 -o root -g wheel "$tmp" "$sudoers_target"
@@ -9076,7 +9097,7 @@ DIFF_JSON='
 # workdir, as the text form's diff does.
 diff_json() { # <old> <new> <old-frozen> <new-frozen>
   local recs doc
-  [ -n "$workdir" ] || workdir="$(mktemp -d)"
+  [ -n "$workdir" ] || workdir="$(pinned_mktemp -d)"
   FREEZE_N=$((FREEZE_N + 1))
   recs="$workdir/diff.$FREEZE_N"
   if cmp -s -- "$3" "$4"; then
