@@ -10,9 +10,11 @@
 # run skips it and names it again in the summary after the plan. Run it
 # sandbox-off before a public release (pushing its tag).
 #
-# The scratch dir is the per-user temp dir (getconf DARWIN_USER_TEMP_DIR), not
-# $TMPDIR: Claude Code points TMPDIR under /private/tmp, a world-writable
-# ancestor the mode checks under test rightly refuse. Every git call here is
+# The scratch dir is agents-tests in the per-user temp dir (getconf
+# DARWIN_USER_TEMP_DIR), not $TMPDIR: Claude Code points TMPDIR under
+# /private/tmp, a world-writable ancestor the mode checks under test rightly
+# refuse. A sandbox that keeps the rest of the per-user temp dir closed can open
+# that one folder; without it the temp dir itself is used. Every git call here is
 # `git -C <absolute path>` and S8 asserts the fixture's own toplevel first, so
 # a denied init fails loudly instead of silently operating on a PARENT
 # repository.
@@ -203,6 +205,8 @@ command -v git >/dev/null 2>&1 || bail "git is required for S8"
 # --- stub construction ------------------------------------------------------
 
 SCRATCH_BASE="$(getconf DARWIN_USER_TEMP_DIR 2>/dev/null)" || SCRATCH_BASE="${TMPDIR:-/tmp}"
+mkdir -p "${SCRATCH_BASE%/}/agents-tests" 2>/dev/null || true
+[ -d "${SCRATCH_BASE%/}/agents-tests" ] && SCRATCH_BASE="${SCRATCH_BASE%/}/agents-tests"
 FIX="$(mktemp -d "${SCRATCH_BASE%/}/pinned-harness.XXXXXX")"
 FIX="$(cd "$FIX" && pwd -P)"
 STUB="$FIX/pinned-stub"
