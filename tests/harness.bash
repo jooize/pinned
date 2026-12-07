@@ -6673,6 +6673,56 @@ assert_eq "$(grep -cE '\$\(mktemp( -d)?\)' "$SRC" || true)" 0 \
 
 
 # ---------------------------------------------------------------------------
+say "S31: a pinned gid another group holds stops the activation (check-ids.bash)"
+# ---------------------------------------------------------------------------
+# nix-darwin creates a missing pinned group without asking whether another
+# group holds its gid, so the module runs check-ids.bash first. Driven
+# through a copy whose PATH line puts a stub dscl first; the stub prints
+# the fixture listing for /Groups or /Users, or fails when told to.
+CHK_SRC="$(dirname "$HERE")/nix/check-ids.bash"
+CHK_STUB="$FIX/check-ids-stub"
+CHK="$FIX/check-ids.bash"
+mkdir -p "$CHK_STUB"
+cat > "$CHK_STUB/dscl" <<'EOF'
+#!/bin/sh
+[ -e "$CHK_FIX/dscl-fails" ] && { echo "dscl: stub failure" >&2; exit 1; }
+case "$3" in
+  /Groups) cat "$CHK_FIX/groups" ;;
+  /Users) cat "$CHK_FIX/users" ;;
+  *) echo "dscl stub: unexpected $*" >&2; exit 3 ;;
+esac
+EOF
+chmod 755 "$CHK_STUB/dscl"
+sed "s|^PATH=/usr/bin:/bin\$|PATH=$CHK_STUB:/usr/bin:/bin|" "$CHK_SRC" > "$CHK"
+grep -qF "PATH=$CHK_STUB:/usr/bin:/bin" "$CHK" || bail "CHECK-IDS SED FAILED: its PATH line did not land in the copy"
+CHK_FIX="$FIX/check-ids-fix"
+mkdir -p "$CHK_FIX"
+printf '%s\n' 'staff 20' '_alice-pinned 401' '_other 402' > "$CHK_FIX/groups"
+printf '%s\n' 'root 0' > "$CHK_FIX/users"
+run_chk() { RC=0; CHK_FIX="$CHK_FIX" "$HARNESS_BASH" "$CHK" "$@" >"$OUT" 2>"$ERRF" || RC=$?; }
+
+run_chk security.pinned group _alice-pinned 401 group _bob-pinned 403
+assert_exit "$RC" 0 "gids that are free or held by their own group pass"
+run_chk security.pinned group _bob-pinned 402
+assert_exit "$RC" 1 "a gid another group holds stops the activation"
+assert_contains "$ERRF" "security.pinned.gids pins gid 402 for _bob-pinned, but it belongs to _other" \
+  "the refusal names the option, the id and the group that holds it"
+run_chk security.pinned group _alice-pinned 401 group _bob-pinned 402
+assert_exit "$RC" 1 "one taken gid stops it even when the rest are fine"
+touch "$CHK_FIX/dscl-fails"
+run_chk security.pinned group _alice-pinned 401
+assert_exit "$RC" 1 "gids that cannot be listed stop the activation (fail closed)"
+assert_contains "$ERRF" "cannot list group ids" "the refusal says the ids could not be listed"
+rm -f "$CHK_FIX/dscl-fails"
+run_chk security.pinned group _bob-pinned 4x2
+assert_exit "$RC" 2 "an id that is not a number is a usage error"
+assert_contains "$MODULE_NIX" 'system.activationScripts.preActivation.text' \
+  "the module runs the check in nix-darwin's preActivation step"
+assert_contains "$MODULE_NIX" '${./check-ids.bash} security.pinned' \
+  "the module passes check-ids.bash its option name"
+assert_eq "$(grep -ci pinnix "$CHK_SRC" || true)" 0 "check-ids.bash names no tool built on pinned"
+
+# ---------------------------------------------------------------------------
 printf '1..%d\n' "$TESTS"
 say "$PASS passed, $FAIL failed, $SKIP skipped"
 NL=$'\n'

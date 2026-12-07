@@ -214,8 +214,9 @@ in
         live in the config, and on-disk group ownership keeps its
         meaning across any recreation. On Darwin every managed group
         must either appear here or be covered by allocateIds = true.
-        Deletion is a manual ceremony either way: nix-darwin refuses to
-        delete accounts with ids <= 501.
+        On Darwin, activation stops before any change when a gid named
+        here belongs to a different group. Deletion is a manual ceremony
+        either way: nix-darwin refuses to delete accounts with ids <= 501.
       '';
     };
 
@@ -358,6 +359,15 @@ in
       }) declaredGroups);
       system.activationScripts.extraActivation.text = lib.mkAfter
         (lib.concatMapStrings darwinGroup imperativeGroups);
+      # nix-darwin creates a missing pinned group without asking whether
+      # another group already holds its gid, so a taken gid would be shared
+      # silently. check-ids.bash stops the activation first, before any
+      # step changes anything.
+      system.activationScripts.preActivation.text =
+        lib.mkIf (declaredGroups != [ ]) (lib.mkAfter ''
+          ${pkgs.bash}/bin/bash -p ${./check-ids.bash} security.pinned ${lib.escapeShellArgs
+            (lib.concatMap (g: [ "group" g.name (toString cfg.gids.${g.name}) ]) declaredGroups)} || exit 1
+        '');
     })
     (lib.mkIf pkgs.stdenv.hostPlatform.isLinux {
       # NixOS allocates system gids itself; a declared gid just pins it.
