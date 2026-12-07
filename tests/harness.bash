@@ -313,11 +313,27 @@ else
   skip "S0" "no /bin/bash -- the 3.2 floor is unmeasurable here"
 fi
 
+# The PATH line the Nix module writes into the installed script (its `to`
+# value in nix/module.nix, which replaces the source's OS default), baked
+# into every stub the same way, so a stub runs the programs the installed
+# tool runs. On a nix-darwin host that puts the system profile's git ahead
+# of Apple's /usr/bin/git, a stub that asks xcrun which git to run and,
+# sandboxed, takes about two seconds a call and prints cache errors (xcrun
+# cannot write its cache in the per-user temp folder). Without a system
+# profile, PATH falls through to the OS default, as the source's does.
+MODULE_NIX="$(dirname "$HERE")/nix/module.nix"
+STUB_PATH="$(sed -n 's/^ *to = "\\nexport PATH=\([^"\\]*\)\\n";$/\1/p' "$MODULE_NIX")"
+case "$STUB_PATH" in
+  ''|*$'\n'*|*'#'*|*"'"*|*'&'*|*'\'*)
+    bail "MODULE ANCHOR DRIFT: want one PATH line in $MODULE_NIX, got '$STUB_PATH'" ;;
+esac
+
 # The seams both stubs share. Held in an array because a SECOND stub (the
 # preview one built further down) needs exactly these and a different
 # elevation seam -- two copies of this list would drift.
 STUB_SED=(
     -e "1s#^\#!/bin/bash -p\$#\#!$HARNESS_BASH -p#"
+    -e "s#^export PATH=/usr/bin:/bin:/usr/sbin:/sbin\$#export PATH=$STUB_PATH#"
     -e "s#^PINNED_ROOT=/var/db/pinned\$#PINNED_ROOT='$PINNED_ROOT'#"
     -e "s#^PINNED_MACHINE_POLICY=/etc/pinned/ignorable.json\$#PINNED_MACHINE_POLICY='$PINNED_MACHINE_POLICY'#"
     -e 's/^  \[ "\$EUID" -eq 0 \] ||.*/  :/'
@@ -357,6 +373,9 @@ if ! grep -q "^INSTALL_TARGET='$INSTALL_TARGET'\$" "$STUB"; then
   bail "STUB SED FAILED: the install target was not baked"
 fi
 if grep -q '</dev/tty' "$STUB"; then bail "STUB SED FAILED: /dev/tty survives"; fi
+if [ "$(grep -cxF "export PATH=$STUB_PATH" "$STUB")" != 1 ]; then
+  bail "STUB SED FAILED: the module's PATH line was not baked"
+fi
 if ! grep -q '^drain_tty() {$' "$STUB" || ! grep -q '^  return 0$' "$STUB"; then
   bail "STUB SED FAILED: drain_tty was not neutralized"
 fi
@@ -406,6 +425,9 @@ build_preview() { # copy target
 
   if grep -q 'exec sudo -- ' "$1"; then
     bail "PREVIEW SED FAILED: an exec sudo survives in $1"
+  fi
+  if [ "$(grep -cxF "export PATH=$STUB_PATH" "$1")" != 1 ]; then
+    bail "PREVIEW SED FAILED: the module's PATH line was not baked in $1"
   fi
   if [ "$(grep -c '^ *exit 97$' "$1")" != 2 ]; then
     bail "PREVIEW SED FAILED: sudo markers in $1"
@@ -1194,8 +1216,10 @@ fi
 # resolve from that empty dir.
 need '^export PATH=/usr/bin:/bin:/usr/sbin:/sbin$' 1 'pinned trusted PATH'
 NOJQ="$FIX/nojq-bin"; mkdir -p "$NOJQ"
-sed "s#^export PATH=/usr/bin:/bin:/usr/sbin:/sbin\$#export PATH='$NOJQ'#" "$LIB" \
+sed "s#^export PATH=$STUB_PATH\$#export PATH='$NOJQ'#" "$LIB" \
   > "$FIX/nojq-lib.bash"
+[ "$(grep -cxF "export PATH='$NOJQ'" "$FIX/nojq-lib.bash")" = 1 ] \
+  || bail "NOJQ SED FAILED: the stub's PATH line was not rewritten"
 cat > "$FIX/nojq-probe" <<EOF
 #!$HARNESS_BASH
 set -euo pipefail
@@ -6497,9 +6521,11 @@ b"
   # shows jq was asked for before any path was looked at.
   NOJQ_GIT="$FIX/nojq-git-bin"
   mkdir -p "$NOJQ_GIT"
-  ln -sf "$(PATH=/usr/bin:/bin:/usr/sbin:/sbin command -v git)" "$NOJQ_GIT/git"
-  sed "s#^export PATH=/usr/bin:/bin:/usr/sbin:/sbin\$#export PATH='$NOJQ_GIT'#" "$STUB" > "$FIX/nojq-stub"
+  ln -sf "$(PATH="$STUB_PATH" command -v git)" "$NOJQ_GIT/git"
+  sed "s#^export PATH=$STUB_PATH\$#export PATH='$NOJQ_GIT'#" "$STUB" > "$FIX/nojq-stub"
   chmod 755 "$FIX/nojq-stub"
+  [ "$(grep -cxF "export PATH='$NOJQ_GIT'" "$FIX/nojq-stub")" = 1 ] \
+    || bail "NOJQ SED FAILED: the stub's PATH line was not rewritten"
   RC=0
   "$FIX/nojq-stub" diff --format json "$DD/no-such" "$DD/new" </dev/null >"$OUT" 2>"$ERRF" || RC=$?
   assert_exit "$RC" 1 "no jq in the trusted PATH refuses the json form"
