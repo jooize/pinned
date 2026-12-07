@@ -207,7 +207,8 @@ command -v git >/dev/null 2>&1 || bail "git is required for S8"
 SCRATCH_BASE="$(getconf DARWIN_USER_TEMP_DIR 2>/dev/null)" || SCRATCH_BASE="${TMPDIR:-/tmp}"
 mkdir -p "${SCRATCH_BASE%/}/agents-tests" 2>/dev/null || true
 [ -d "${SCRATCH_BASE%/}/agents-tests" ] && SCRATCH_BASE="${SCRATCH_BASE%/}/agents-tests"
-FIX="$(mktemp -d "${SCRATCH_BASE%/}/pinned-harness.XXXXXX")"
+FIX="$(mktemp -d "${SCRATCH_BASE%/}/pinned-harness.XXXXXX")" ||
+  bail "cannot create a fixture directory in ${SCRATCH_BASE%/} (a sandbox that closes the per-user temp directory must open its agents-tests directory for reading and writing)"
 FIX="$(cd "$FIX" && pwd -P)"
 STUB="$FIX/pinned-stub"
 LIB="$FIX/pinned-lib.bash"
