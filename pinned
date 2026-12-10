@@ -8328,9 +8328,20 @@ list_json_entry() { # path
 #   problems     list_entry's codes, [] for a sound entry
 # Paths are JSON strings, so a path that is not valid UTF-8 is not
 # represented byte for byte (macOS volumes refuse such names).
+#
+# The stream ends with the marker "end" after the last NUL (list_json
+# below). jq 1.6 (Debian 12's) drops NUL bytes at the very end of its
+# input, so a stream ending in empty fields lost them and the last entry
+# came up short; NULs followed by other bytes come through. The program
+# checks the marker and the field count and stops with an error instead of
+# printing a short or shifted listing.
 LIST_JSON='
   def nz: if . == "" then null else . end;
-  split("\u0000") | .[:-1] as $f
+  split("\u0000")
+  | if .[-1] != "end" then error("pinned: list stream lost its end marker") else . end
+  | .[:-1] as $f
+  | if ($f | length) % 9 != 0
+    then error("pinned: list stream has \($f | length) fields, not a multiple of 9") else . end
   | {schema: 1,
      pins: [range(0; $f | length; 9) as $i | $f[$i:$i + 9]
             | {path: .[0], type: (.[1] | nz), kind: (.[2] | nz),
@@ -8339,6 +8350,11 @@ LIST_JSON='
                ignored: (.[6] | if . == "" then null else fromjson end),
                custody: (.[7] | nz),
                problems: (.[8] | if . == "" then [] else split(" ") end)}]}'
+
+# The JSON document for whatever "$@" prints with list_json_entry.
+list_json() { # command [args...]
+  { "$@"; printf 'end'; } | jq -Rs "$LIST_JSON"
+}
 
 
 # A path as a person reads it: $HOME as ~. Still the raw bytes -- a path is
@@ -8654,7 +8670,7 @@ do_list() {
   # pins lie under here" gets the true answer, none, and keeps the nonzero
   # exit for a listing it could not read.
   if [ ! -d "$sroot" ]; then
-    if [ "$LW_VIEW" = json ]; then printf '' | jq -Rs "$LIST_JSON"; else echo "No pins yet."; fi
+    if [ "$LW_VIEW" = json ]; then list_json true; else echo "No pins yet."; fi
     return 0
   fi
   [ -r "$sroot" ] || {
@@ -8663,7 +8679,7 @@ do_list() {
   }
   RP_N=0 FP_N=0 LW_SEEN=0 LW_FOUND=0
   if [ "$LW_VIEW" = json ]; then
-    list_walk "$sroot" | jq -Rs "$LIST_JSON"
+    list_json list_walk "$sroot"
     return 0
   fi
   list_walk "$sroot"

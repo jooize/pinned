@@ -1605,6 +1605,20 @@ if command -v jq >/dev/null 2>&1; then
   run_pinned_split list --format json --under /
   assert_eq "$(jq '.pins | length' "$OUT")" "$(jq '.pins | length' < <("$STUB" list --format json))" \
             "--under / lists every pin"
+  # jq 1.6 (Debian 12) drops NUL bytes at the very end of its input, so the
+  # stream ends with a marker after the last NUL, and the program refuses a
+  # stream without it rather than printing a short listing. Both run the
+  # stub's own LIST_JSON.
+  list_prog="$(awk '/^LIST_JSON=/{on=1; sub(/^LIST_JSON=./, "")} on{print} on && /'"'"'$/{exit}' "$STUB")"
+  list_prog="${list_prog%\'}"
+  tail_rc=0
+  tail_err="$(printf '/a\0file\0sha256\0abc\0\0\0\0kept' | jq -Rs "$list_prog" 2>&1 >/dev/null)" || tail_rc=$?
+  assert_exit "$tail_rc" 5 "a stream that lost its tail stops jq"
+  assert_eq "$tail_err" "jq: error (at <stdin>:0): pinned: list stream lost its end marker" \
+            "and names the lost end marker"
+  assert_eq "$(printf '/a\0file\0sha256\0abc\0\0\0\0kept\0\0end' | jq -c "$list_prog" -Rs)" \
+            '{"schema":1,"pins":[{"path":"/a","type":"file","kind":"sha256","digest":"abc","record_path":null,"release":null,"ignored":null,"custody":"kept","problems":[]}]}' \
+            "a stream with the marker keeps its trailing empty fields"
 else
   skip "S7 list --format json cases" "no jq in the trusted PATH"
 fi
