@@ -7090,6 +7090,48 @@ y
 fi
 
 # ---------------------------------------------------------------------------
+say "S33: the temporary directory is removed"
+# ---------------------------------------------------------------------------
+# REGRESSION cases. status and list verify each file in a ( ) subshell, and
+# list --format json --stale walks the slots in a pipeline stage; neither
+# runs the EXIT trap that removes the workdir, so each left one pinned.*
+# directory in TMPDIR per file it verified. Each case gets its own empty
+# TMPDIR to count in.
+mkdir -p "$SUB/w"
+printf 'workdir one\n' > "$SUB/w/one.txt"
+printf 'workdir two\n' > "$SUB/w/two.txt"
+seed_pin "$SUB/w/one.txt" "$(digest_of "$SUB/w/one.txt")"
+seed_pin "$SUB/w/two.txt" "$(digest_of "$SUB/w/two.txt")"
+TMP_N=0
+fresh_tmpdir() { TMP_N=$((TMP_N + 1)); WTMP="$FIX/wtmp.$TMP_N"; mkdir -p "$WTMP"; }
+left_in() { find "$1" -mindepth 1 -maxdepth 1 -name 'pinned.*' | wc -l | tr -d ' '; }
+
+fresh_tmpdir
+TMPDIR="$WTMP" run_pinned list --under "$SUB/w"
+assert_exit "$RC" 0 "list over two file pins exits 0"
+assert_contains "$OUT" "2 current" "and verifies both"
+assert_eq "$(left_in "$WTMP")" 0 "list leaves no pinned.* directory in TMPDIR"
+fresh_tmpdir
+TMPDIR="$WTMP" run_pinned status "$SUB/w/one.txt"
+assert_contains "$OUT" "live file matches the record" "status verifies the file"
+assert_eq "$(left_in "$WTMP")" 0 "status leaves no pinned.* directory in TMPDIR"
+if command -v jq >/dev/null 2>&1; then
+  printf 'workdir two, edited\n' > "$SUB/w/two.txt"
+  fresh_tmpdir
+  TMPDIR="$WTMP" run_pinned_split list --format json --stale --under "$SUB/w"
+  assert_eq "$(jq -r '[.pins[].path] | join(",")' "$OUT")" "$SUB/w/two.txt" \
+    "list --format json --stale verifies each file and keeps the changed one"
+  assert_eq "$(left_in "$WTMP")" 0 "list --format json --stale leaves no pinned.* directory in TMPDIR"
+  printf 'workdir two\n' > "$SUB/w/two.txt"
+else
+  skip "S33 list --format json --stale cases" "no jq in the trusted PATH"
+fi
+fresh_tmpdir
+TMPDIR="$WTMP" run_pinned verify "$SUB/w/one.txt"
+assert_exit "$RC" 0 "verify exits 0"
+assert_eq "$(left_in "$WTMP")" 0 "verify leaves no pinned.* directory in TMPDIR"
+
+# ---------------------------------------------------------------------------
 printf '1..%d\n' "$TESTS"
 say "$PASS passed, $FAIL failed, $SKIP skipped"
 NL=$'\n'

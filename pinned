@@ -2196,7 +2196,7 @@ sgit_diff() {
 # an explicit exit, not set -e, which a caller under `||` switches off
 # (approve_step_walk is one).
 sgit_diff_file() {
-  [ -n "$workdir" ] || workdir="$(pinned_mktemp -d)"
+  ensure_workdir
   FREEZE_N=$((FREEZE_N + 1))
   DIFF_FILE="$workdir/diff.$FREEZE_N"
   sgit_diff "$@" >"$DIFF_FILE" || exit 1
@@ -2352,7 +2352,7 @@ file_diff_git() { # <old-frozen> <new-frozen> <old-label> <new-label>
 # substitution, so that exit ends the process and not a subshell.
 file_diff_capture() { # <old-frozen> <new-frozen> <old-label> <new-label>
   local _fd_shape
-  [ -n "$workdir" ] || workdir="$(pinned_mktemp -d)"
+  ensure_workdir
   FREEZE_N=$((FREEZE_N + 1))
   FD_DIFF_FILE="$workdir/diff.$FREEZE_N"
   (set +e
@@ -3556,8 +3556,20 @@ workdir="" FREEZE_N=0
 # into exit 1 -- live-fired in the build harness).
 cleanup_workdir() { [ -z "$workdir" ] || rm -rf "$workdir"; }
 trap cleanup_workdir EXIT
-freeze_file() {
+# Makes the workdir once; every file in it goes through here first. THE
+# WORKDIR BELONGS TO THE MAIN SHELL: a ( ) subshell, a pipeline stage or a
+# command substitution never runs the EXIT trap above, so a workdir made
+# there is never removed (one pinned.* per call, left in TMPDIR). A caller
+# that runs a workdir user in one -- status and list run do_verify in ( ),
+# list --format json --stale runs list_walk in a pipeline -- calls this
+# first, in the main shell, and the subshell reuses that workdir. An exec
+# skips the trap too; the exec sudo hand-offs run in the top-level
+# dispatch, which calls no workdir user before it execs.
+ensure_workdir() {
   [ -n "$workdir" ] || workdir="$(pinned_mktemp -d)"
+}
+freeze_file() {
+  ensure_workdir
   FREEZE_N=$((FREEZE_N + 1))
   FROZEN_COPY="$workdir/frozen.$FREEZE_N"
   cat -- "$1" >"$FROZEN_COPY"
@@ -3619,7 +3631,7 @@ resolve_repo() {
 # Open an empty copy of $repo for reading. copy_fetch fills it.
 copy_open() {
   local fmt
-  [ -n "$workdir" ] || workdir="$(pinned_mktemp -d)" || exit 1
+  ensure_workdir
   FREEZE_N=$((FREEZE_N + 1))
   # The same hash as the user's repository, or the two cannot talk.
   fmt="$(sgit_dir="$repo" sgit rev-parse --show-object-format)" || exit 1
@@ -8323,6 +8335,9 @@ do_status_file() {
         printf '%scustody:%s    none  %s(a consumer brings its own witness: verify --baseline, or re-approve with --store)%s\n' \
           "$C_DIM" "$C_OFF" "$C_DIM" "$C_OFF"
       fi
+      # In this shell, so the subshell's frozen copy lands where the EXIT
+      # trap removes it (see ensure_workdir).
+      ensure_workdir
       rc=0; (do_verify "$path" >/dev/null 2>&1) || rc=$?
       case "$rc" in
         0)  printf '%sstate:%s      %s✓ live file matches the record%s\n' "$C_DIM" "$C_OFF" "$C_GRN" "$C_OFF" ;;
@@ -8588,6 +8603,9 @@ list_live() { # path
   if list_has_problem slot-malformed; then LV_CLASS=bad LV_MSG="malformed slot"; return 0; fi
   if list_has_problem record-corrupt; then LV_CLASS=bad LV_MSG="corrupt record"; return 0; fi
   if [ "$L_TYPE" = file ]; then
+    # In this shell, so the subshell's frozen copy lands where the EXIT
+    # trap removes it (see ensure_workdir; the json view made it already).
+    ensure_workdir
     rc=0; (do_verify "$path" >/dev/null 2>&1) || rc=$?
     case "$rc" in
       0)  LV_CLASS=ok   LV_MSG=current ;;
@@ -8883,6 +8901,10 @@ do_list() {
   }
   RP_N=0 FP_N=0 LW_SEEN=0 LW_FOUND=0
   if [ "$LW_VIEW" = json ]; then
+    # list_json runs list_walk as a pipeline stage, a subshell: with --stale
+    # it verifies each file, so the workdir is made first, in this shell
+    # (see ensure_workdir).
+    [ "$LW_STALE" -eq 0 ] || ensure_workdir
     list_json list_walk "$sroot"
     return 0
   fi
@@ -9329,7 +9351,7 @@ DIFF_JSON='
 # workdir, as the text form's diff does.
 diff_json() { # <old> <new> <old-frozen> <new-frozen>
   local recs doc
-  [ -n "$workdir" ] || workdir="$(pinned_mktemp -d)"
+  ensure_workdir
   FREEZE_N=$((FREEZE_N + 1))
   recs="$workdir/diff.$FREEZE_N"
   if cmp -s -- "$3" "$4"; then
