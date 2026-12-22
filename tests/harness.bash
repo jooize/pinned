@@ -68,7 +68,7 @@
 #     chowning one to a third account needs root. The decision itself is
 #     covered as a predicate instead (S3b drives owner_admitted through the
 #     PROBE, root-only owners included) plus a source-level check that
-#     do_verify still calls it; what stays uncovered is only the stat_owner
+#     do_verify still calls it; what stays uncovered is only that owner
 #     read and the wording of the two refusals. The MODE half is real (S3)
 #   - blake2b/blake3 algorithms are not exercised (sha256 only)
 #   - `status <repo>`'s dirty-tree warning (S32 has the preview's note)
@@ -602,10 +602,13 @@ assert_eq "$POUT" "$SUB/nowhere/rel.txt" "relative missing path becomes absolute
 # ---------------------------------------------------------------------------
 say "S2: encode / decode"
 # ---------------------------------------------------------------------------
+# decode answers in a variable; the `x` keeps a newline the path ends in.
+decoded() { ENC="$1" "$PROBE" eval 'decode "$ENC"; printf "%sx" "$DECODED"'; }
 rt() { # path label -- round-trip identity plus the slot-name charset
   local enc dec
   enc="$("$PROBE" encode "$1")"
-  dec="$("$PROBE" decode "$enc")"
+  dec="$(decoded "$enc")"
+  dec="${dec%x}"
   assert_eq "$dec" "$1" "round-trip: $2"
   case "$enc" in
     *[!A-Za-z0-9._%-]*) fail "charset: $2" "encoded '$enc' has an out-of-set byte" ;;
@@ -623,6 +626,29 @@ rt '/tmp/$(id -un)/`whoami`/x'                            "command substitution 
 rt "/tmp/it's \"quoted\"/x"                               "quotes"
 rt "$NFC"                                                 "UTF-8 NFC"
 rt "$NFD"                                                 "UTF-8 NFD"
+rt "/tmp/100%/%2F/%zz/%"                                  "literal percent signs"
+# Every byte a path can hold but the newline (awk reads lines, so encode
+# never saw one), once as the C locale reads it and once as UTF-8 does,
+# where the high bytes are an invalid sequence.
+ALLB="/" ALLN=1
+while [ "$ALLN" -le 255 ]; do
+  if [ "$ALLN" -ne 10 ]; then
+    printf -v ALLO '%03o' "$ALLN"
+    printf -v ALLC "\\$ALLO"
+    ALLB="$ALLB$ALLC"
+  fi
+  ALLN=$((ALLN + 1))
+done
+rt "$ALLB"                                                "every byte"
+ALLE="$("$PROBE" encode "$ALLB")"
+ALLU="$(LC_ALL=en_US.UTF-8 ENC="$ALLE" "$PROBE" eval 'decode "$ENC"; printf "%s" "$DECODED"' | od -An -tx1)"
+assert_eq "$ALLU" "$(printf '%s' "$ALLB" | od -An -tx1)" "every byte decodes the same under a UTF-8 locale"
+
+assert_eq "$(decoded '%2Ftmp%2fx%C3%a9')" $'/tmp/x\xc3\xa9x' "decode reads either case of hex digit"
+assert_eq "$(decoded '%2Ftmp%2Fa%4%zz%')" '/tmp/a%4%zz%x' "a % without two hex digits stays as it is"
+assert_eq "$(decoded '%2Ftmp%2Fa%0A')" $'/tmp/a\nx' "a newline the path ends in survives"
+assert_eq "$(ENC=%2Ftmp%2Fa "$PROBE" eval 'PATH=/nonexistent; decode "$ENC"; printf "%s" "$DECODED"')" "/tmp/a" \
+          "decode starts no program (list decodes every slot on the machine)"
 
 assert_eq "$("$PROBE" encode "/Users/jooize/Projects/pinned")" \
           "%2FUsers%2Fjooize%2FProjects%2Fpinned" \
@@ -729,6 +755,28 @@ assert_exit "$RC" 0 "remediated mode verifies again"
 run_pinned verify "$SUB/v/never/existed/at/all.txt"
 assert_exit "$RC" 10 "absent path under a MISSING parent, no slot -> 10 (launch regression)"
 assert_contains "$OUT" "no slot" "the missing-parent case still reaches the slot verdict"
+
+# ---------------------------------------------------------------------------
+say "S3a: owner and mode, and the walk up to /"
+# ---------------------------------------------------------------------------
+mkdir -p "$SUB/om/mid/leaf"
+printf 'x\n' > "$SUB/om/mid/leaf/f"
+chmod 640 "$SUB/om/mid/leaf/f"
+run_probe eval "read_owner_mode '$SUB/om/mid/leaf/f'; printf '%s|%s' \"\${OM_OWNER%%:*}\" \"\$OM_MODE\""
+assert_eq "$POUT" "$USERNAME|640" "one read gives the owner and the mode"
+run_probe eval 'stat_owner_mode() { echo "root:Domain Users 755"; }; read_owner_mode /x; printf "%s|%s" "$OM_OWNER" "$OM_MODE"'
+assert_eq "$POUT" "root:Domain Users|755" "a group name with a space is not read as the mode"
+run_probe eval 'OM_OWNER=root:wheel OM_MODE=755; verify_root_owned_path /nonexistent/x'
+assert_exit "$RC" 1 "a path stat cannot read is refused, never judged by the previous answer"
+run_probe eval 'OM_OWNER=root:wheel OM_MODE=640; verify_record_file /nonexistent/x'
+assert_exit "$RC" 1 "and so is a record"
+run_probe eval 'verify_root_owned_path() { printf "%s|" "$1"; }; verify_ancestry "/a/b c/d/e"'
+assert_eq "$POUT" "/a/b c/d|/a/b c|/a|" "the walk checks every directory above the path, nearest first"
+run_probe eval 'verify_root_owned_path() { [ "$1" != /a/b ]; }; verify_ancestry /a/b/c/d'
+assert_exit "$RC" 1 "one refused directory in the middle refuses the walk"
+run_probe eval 'verify_root_owned_path() { :; }; verify_ancestry a/b'
+assert_exit "$RC" 1 "a relative path is refused, not walked"
+assert_contains "$ERRF" "not an absolute path" "and the refusal says why"
 
 # ---------------------------------------------------------------------------
 say "S3b: owner_admitted (the owner half of the exit-30 invariant)"

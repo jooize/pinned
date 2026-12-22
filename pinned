@@ -458,12 +458,22 @@ fi
 # /run/current-system link shows root:daemon purely because /private/var/run
 # is group daemon).
 if stat --version >/dev/null 2>&1; then
-  stat_owner() { stat -Lc '%U:%G' "$1"; }
-  stat_mode()  { stat -Lc '%a' "$1"; }
+  stat_owner_mode() { stat -Lc '%U:%G %a' "$1"; }
 else
-  stat_owner() { stat -Lf '%Su:%Sg' "$1"; }
-  stat_mode()  { stat -Lf '%OLp' "$1"; }
+  stat_owner_mode() { stat -Lf '%Su:%Sg %OLp' "$1"; }
 fi
+
+# A path's owner:group in OM_OWNER and its mode in OM_MODE, both from ONE
+# stat: the pair describes one object at one moment, and a walk up to / runs
+# one process per component. The mode is what follows the LAST space, since
+# a directory service's group name can hold spaces. When stat fails both are
+# empty, which no allowlist admits, and the return is 1.
+read_owner_mode() { # path
+  local both
+  OM_OWNER="" OM_MODE=""
+  both="$(stat_owner_mode "$1")" || return 1
+  OM_OWNER="${both% *}" OM_MODE="${both##* }"
+}
 
 # Is a path gone? Asked of stat itself, because `[ -e ]` is false both for
 # a path that is missing and for one this process may not look at (a
@@ -503,8 +513,9 @@ path_gone() { # path
 # which bytes a path reaches: a swapped binary makes sudo refuse.
 verify_root_owned_path() {
   local path="$1" owner mode
-  owner="$(stat_owner "$path")"
-  mode="$(stat_mode "$path")"
+  # A failed stat leaves both empty, and the allowlists below refuse that.
+  read_owner_mode "$path" || :
+  owner="$OM_OWNER" mode="$OM_MODE"
   case "$owner" in
     root:daemon)
       case "$mode" in
@@ -535,14 +546,14 @@ verify_root_owned_path() {
 # verify_root_owned_path; this one admits plain-file modes like 640.)
 verify_record_file() {
   local f="$1" owner mode
-  owner="$(stat_owner "$f")" || return 1
+  read_owner_mode "$f" || return 1
+  owner="$OM_OWNER" mode="$OM_MODE"
   case "$owner" in
     root:*) ;;
     *)
       error "a record owned by $owner, expected owner root: " "$f"
       return 1 ;;
   esac
-  mode="$(stat_mode "$f")"
   case "$mode" in
     *[2367]?|*[2367])
       error "a record with mode $mode (group/other-writable), refused: " "$f"
@@ -571,11 +582,16 @@ owner_admitted() { # <owner-name> <tier-user>
 
 verify_ancestry() {
   # Walk ancestry of a path (itself excluded) up to /, verify each dir.
-  local p
-  p="$(dirname "$1")"
-  while [ "$p" != "/" ]; do
+  # Every caller passes an absolute path; a relative one has no ancestry to
+  # walk to /, so it is refused rather than half checked.
+  local p="$1"
+  case "$p" in
+    /*) ;;
+    *)  error "not an absolute path, so its ancestry cannot be checked: " "$p"
+        return 1 ;;
+  esac
+  while p="${p%/*}"; [ -n "$p" ]; do
     verify_root_owned_path "$p" || return 1
-    p="$(dirname "$p")"
   done
 }
 
@@ -3110,23 +3126,27 @@ encode() {
       printf "%s", out
     }'
 }
-decode() {
-  printf '%s' "$1" | LC_ALL=C awk '
-    function unhex(h,   digits, v, j) {
-      digits = "0123456789ABCDEF"; v = 0
-      for (j = 1; j <= 2; j++) v = v * 16 + index(digits, toupper(substr(h, j, 1))) - 1
-      return v
-    }
-    {
-      out = ""; n = length($0)
-      for (i = 1; i <= n; i++) {
-        c = substr($0, i, 1)
-        if (c == "%" && i + 2 <= n && substr($0, i + 1, 2) ~ /^[0-9A-Fa-f][0-9A-Fa-f]$/) {
-          out = out sprintf("%c", unhex(substr($0, i + 1, 2))); i += 2
-        } else out = out c
-      }
-      printf "%s", out
-    }'
+# The path a slot name spells, in DECODED. In the shell and into a variable,
+# not through awk and a command substitution: `list` decodes every slot's
+# name before it can filter, so a process here is one per pin on the machine
+# (and a substitution would drop a newline the path ends in). A % that no
+# two hex digits follow stays as it is; %00 yields nothing, since no path
+# holds a NUL. The digits are spelled out because a range is the locale's.
+decode() { # slot-name
+  local s="$1" h c
+  DECODED=""
+  while :; do
+    case "$s" in *%*) ;; *) break ;; esac
+    DECODED="$DECODED${s%%\%*}" s="${s#*%}"
+    h="${s:0:2}"
+    case "$h" in
+      [0123456789ABCDEFabcdef][0123456789ABCDEFabcdef])
+        printf -v c "\\x$h"
+        DECODED="$DECODED$c" s="${s:2}" ;;
+      *) DECODED="$DECODED%" ;;
+    esac
+  done
+  DECODED="$DECODED$s"
 }
 # A slot path for a human's eye: each percent escape dimmed, so the repo
 # path reads through the encoding (`%2FUsers%2Fjooize` shows as the path
@@ -7861,7 +7881,8 @@ do_verify() {
   # lives here, where the path and the tier are in hand.
   if [ -e "$path" ]; then
     local owner mode o
-    owner="$(stat_owner "$path")"
+    read_owner_mode "$path" || exit 1
+    owner="$OM_OWNER" mode="$OM_MODE"
     o="${owner%%:*}"
     if ! owner_admitted "$o" "$tier"; then
       if [ -n "$PINNED_ROOT_ONLY_OWNERS" ]; then
@@ -7871,7 +7892,6 @@ do_verify() {
       fi
       exit 30
     fi
-    mode="$(stat_mode "$path")"
     case "$mode" in
       *[2367]?|*[2367])
         refused "mode $mode (group/other-writable): " "$path"
@@ -8977,7 +8997,8 @@ list_walk() { # slots-dir
   for d in "$1"/*/; do
     d="${d%/}"
     [ -e "$d" ] || continue
-    path="$(decode "${d##*/}")"
+    decode "${d##*/}"
+    path="$DECODED"
     # `--under /` names every path; the boundary pattern below would
     # spell it `//*` and match none.
     if [ -n "$LW_UNDER" ] && [ "$LW_UNDER" != / ]; then
