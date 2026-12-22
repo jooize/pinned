@@ -4,8 +4,9 @@ Review-and-pin trust records behind a human gate. An agent can commit
 anything to a repo you deploy from, or rewrite any file a gate reads;
 nothing becomes trusted until a sudo ceremony says so. `pinned review`
 shows the content root-side -- a repo's diff since the last approval
-straight from the object store (scrubbed git environment: no user
-config, no pager, no hooks), or a file's frozen bytes -- you approve,
+from a copy whose every object was checked against its id (scrubbed git
+environment: no user or repo config, no pager, no hooks), or a file's
+frozen bytes -- you approve,
 and it writes the hash to a root-owned slot. Deploy tooling builds only
 `git+file://...?rev=<pinned hash>`; file-gated consumers ask
 `pinned verify`.
@@ -160,7 +161,7 @@ the nix module; a manual install copies it onto `fish_complete_path` / `fpath`.
                                       trusted re-display, no record: a
                                       file is one read, shown and hashed;
                                       a repo is the tree at its pin, from
-                                      the object store
+                                      a verified copy
     pinned diff [--format text|json] [--] <old> <new>
                                       the change from one file to another,
                                       shown exactly as review --file shows
@@ -468,7 +469,35 @@ Approval history: `log show --predicate 'eventMessage CONTAINS "pinned:"'`
   consumer reads the record through `pinned rev <repo>` (`--release` for
   the declared name) and acts on exactly that rev, re-checking that a
   declared tag still names it; it never opens a slot directly.
-- Rendered diffs are never trusted blindly, in three layers: every git
+- A repo is never read where it lies. Every process running as you can
+  write it, and git believes what it finds there: `info/attributes` turns
+  a change into "Binary files differ", a commit-graph file gives a commit
+  parents or a tree it does not have, a loose object file with other bytes
+  in it is shown under the old id, and `.git/config` names the program
+  that decides whether a signature is good. So `review`, `declare`,
+  `rekey` and `show` fetch the revs they read over `file://` into an empty
+  repository in a private work directory, with `transfer.fsckObjects`, and
+  every read of content or ancestry, signed tags included, happens there.
+  git computes the id of each arriving object from its bytes, so one that
+  is not what its id says stops the ceremony, with the pin unchanged. The
+  copy's config is pinned's own, and it is removed when the run ends.
+  What that means in use:
+  - It costs a fetch of the full history: 0.1 to 1.3 seconds for
+    repositories of up to 750 commits, more for larger ones.
+  - A shallow clone is refused until `git fetch --unshallow` completes it,
+    and so is a history holding an object git's own checker rejects.
+  - Root's work directory is `/tmp/pinned.XXXXXXXX`, readable by root
+    alone. A run that is killed outright leaves it behind until a restart
+    clears `/tmp`.
+  - `status`, `list`, `words` and the preview before sudo read your
+    repository in place. They orient and record nothing; what a review
+    decides on, it reads from its copy. Whether your work tree has
+    uncommitted changes is asked there too, never as root: comparing a
+    file can start a filter program your repository's config names.
+  - It says what you approved, not that the repository stays honest: a
+    deployer must check ids itself when it fetches the rev, as Nix does.
+- The copy is the first layer. Under it, rendered diffs are still never
+  trusted blindly, in three more: every git
   call sets `attr.tree` to the empty tree (so no `.gitattributes` can
   select a driver or filter for any subcommand -- the only repo-wide
   switch git offers); the review helper additionally forces
@@ -508,8 +537,9 @@ Approval history: `log show --predicate 'eventMessage CONTAINS "pinned:"'`
   the stored witness), but a repo's content could only be re-read
   through ambient git -- exactly the falsifiable display the hardening
   above exists to refuse. It re-displays the tree at the pinned rev
-  through `sgit`, records nothing, and reads from the object store, so
-  a dirty work tree changes not a byte of what is shown. Unprivileged
+  through `sgit`, records nothing, and reads from a verified copy, so
+  a dirty work tree changes not a byte of what is shown, and an object
+  that is not what its id says is refused. Unprivileged
   is right here: content-addressing carries the trust (the rev names
   the bytes, and the pin it comes from is root-owned), and the
   root-owned binary is what keeps the display path itself unswappable.

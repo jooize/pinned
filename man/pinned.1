@@ -241,8 +241,11 @@ repository, so a subdirectory is refused with the root named
 (the same rule for every verb that takes a repository).
 Before any sudo prompt, an unprivileged preview shows each repo, the
 commit about to be reviewed, and the commits since the last approval;
-the authoritative review re-derives everything from the object store
-as root, after sudo.
+the authoritative review re-derives everything as root, after sudo,
+from a copy of the repository (see
+.BR "The verified copy" ).
+A work tree with uncommitted changes gets a note there, since only
+committed content is reviewed.
 Each commit in that listing carries its own changed-file, insertion and
 deletion counts, so a subject line cannot pass a large commit off as a
 small one.
@@ -551,6 +554,38 @@ The verdicts \(em one
 row per tag, with git's own words under it, the unsigned name's row and
 the agreement of several tags \(em print after the listing of the commits
 the signature covers, directly above the question.
+.SS The verified copy
+.PP
+Every process running as you can write your repository, and git believes
+what it finds there: attributes that hide a change, a commit\-graph that
+gives a commit other parents, an object file with other bytes in it, a
+configured program that finds every signature good.
+So
+.BR review ,
+.BR declare ,
+.B rekey
+and
+.B show
+fetch the revs they read into an empty repository in a private work
+directory and read content, ancestry and signed tags only there.
+git computes the id of each arriving object from its bytes; one that is
+missing, or is not what its id says, stops the verb with git's own words
+and leaves the record as it was.
+.B git fsck
+in the repository lists such objects.
+The copy is removed when the run ends.
+.PP
+The fetch brings the full history, so a shallow clone is refused until
+.B git fetch \-\-unshallow
+completes it.
+A pinned rev the repository no longer holds is noted, and the move then
+counts as diverged.
+.PP
+.BR status ,
+.BR list ,
+.B words
+and the preview before sudo read the repository in place: they orient,
+and record nothing.
 .SS Declaring a release name
 .TP
 .B declare \fIrepo\fP (\fB\-\-release\fP \fIname\fP | \fB\-\-no\-release\fP) [\fB\-\-yes\fP]
@@ -986,7 +1021,9 @@ Unprivileged and read-only.
 .B status \fIrepo\fP|\fIfile\fP
 Repo: pinned hash vs HEAD, the declared release name in its three
 states (declared and live, rev-only, or stale \(em the live tag no
-longer names the pin, so deploy will refuse), dirty-tree warning, and
+longer names the pin, so deploy will refuse), dirty-tree warning (not
+under sudo: comparing a file can start a filter program the
+repository's config names), and
 an early warning when the checkout no longer holds the pinned rev
 (rewritten history or gc \(em a deploy that needs to re-fetch it would
 fail).
@@ -1021,7 +1058,8 @@ A
 subject, the declared tag if the slot carries one, one line of
 orientation on where live HEAD stands relative to the pin, and the
 full tree at the pinned rev as a diff from the empty tree \(em read
-from the object store, so a dirty work tree cannot alter a byte of it.
+from a verified copy, so neither a dirty work tree nor an altered object
+can change a byte of it.
 The display is of the pin, never of HEAD.
 It goes through the same hardened git path the approval ceremony used,
 which is the point: ambient
@@ -1464,6 +1502,13 @@ rev.
 .TP
 .I /etc/pinned/ignorable.json
 Machine tier of the ignorable-key policy.
+.TP
+.I /tmp/pinned.XXXXXXXX
+Root's work directory for one run: the verified copy, frozen files and
+diffs, readable by root alone and removed at exit.
+Verbs that run as you make theirs in
+.B TMPDIR
+when it is set.
 .TP
 .I /etc/sudoers.d/pinned
 Digest-pinned sudo grant, written by
