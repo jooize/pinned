@@ -4882,7 +4882,7 @@ assert_exit "$RC" 0 "an interpreter under a dir named envs: passes (not an env s
 # pin. A probe cannot reach do_setup (real root), so its position is asserted
 # in the source -- moving the guard after the digest would be a silent regression.
 GUARD_LINE="$(grep -n '^  verify_interpreter_pin "\$target" || exit 1$' "$SRC" | cut -d: -f1)"
-DIGEST_LINE="$(grep -n '^  digest="\$(shasum ' "$SRC" | cut -d: -f1)"
+DIGEST_LINE="$(grep -n '^  digest="\$(scrubbed shasum ' "$SRC" | cut -d: -f1)"
 if [ -n "$GUARD_LINE" ] && [ -n "$DIGEST_LINE" ] && [ "$GUARD_LINE" -lt "$DIGEST_LINE" ]; then
   ok "setup runs the interpreter guard before it computes the sudoers digest"
 else
@@ -5345,8 +5345,9 @@ say "S21: content highlighters decorate only (routing, guards, byte fidelity)"
 # color where the suffix says. The guards refuse what awk would not carry
 # through unchanged.
 # The escape-aware half they share (AWK_UNTRUSTED and the reverse-red
-# constants) lifts with them.
+# constants) lifts with them, and so does the scrub highlight_ok runs jq under.
 {
+  sed -n '/^scrubbed() {/,/^}$/p; /^sjq() {/p' "$SRC"
   sed -n "/^AWK_UNTRUSTED='\$/,/^'\$/p" "$SRC"
   sed -n '/^SGR_RV=/p' "$SRC"
   for fn in highlighter_for highlight_ok highlight_json highlight_bash highlight_md color_diff untrusted_mark; do
@@ -6121,7 +6122,7 @@ y
 
   # FAIL CLOSED: an escaper that fails stops the ceremony. Nothing is shown
   # raw in its place and nothing is recorded.
-  sed 's/^  env -i PATH="\$PATH" perl -e "\$UNTRUSTED_PL" -- "\$@"$/  return 3/' \
+  sed 's/^  scrubbed perl -e "\$UNTRUSTED_PL" -- "\$@"$/  return 3/' \
     "$STUB" > "$FIX/pinned-noesc"
   chmod 755 "$FIX/pinned-noesc"
   assert_eq "$(grep -c '^  return 3$' "$FIX/pinned-noesc")" 1 "the failing-escaper stub took its seam"
@@ -6598,20 +6599,21 @@ fi
 say "S29: what survives -p is cleared first"
 # ---------------------------------------------------------------------------
 # Privileged mode still honors POSIXLY_CORRECT (posix mode) and BASH_COMPAT
-# (a compatibility level), so the script's first command clears both. The
+# (a compatibility level), and macOS's grep adds the options in GREP_OPTIONS
+# to every call, so the script's first command clears all three. The
 # position is asserted in the source (nothing may run before it); the effect
 # through the probe, which sources the library under an environment that
-# sets both, and through a child, which must inherit neither.
+# sets them, and through a child, which must inherit none.
 assert_eq "$(awk 'NR > 1 && !/^#/ && !/^$/ { print; exit }' "$SRC")" \
-  "unset POSIXLY_CORRECT BASH_COMPAT; set +o posix" \
-  "the first command after line 1 clears POSIXLY_CORRECT and BASH_COMPAT"
+  "unset POSIXLY_CORRECT BASH_COMPAT GREP_OPTIONS; set +o posix" \
+  "the first command after line 1 clears POSIXLY_CORRECT, BASH_COMPAT and GREP_OPTIONS"
 RC=0
-POUT="$(env POSIXLY_CORRECT=1 BASH_COMPAT=42 "$PROBE" eval \
+POUT="$(env POSIXLY_CORRECT=1 BASH_COMPAT=42 GREP_OPTIONS=-v "$PROBE" eval \
   'shopt -oq posix && echo posix-on; shopt -q compat42 2>/dev/null && echo compat42
-   echo "vars:${POSIXLY_CORRECT+P}${BASH_COMPAT+C}"; env | grep -c "^POSIXLY_CORRECT=\|^BASH_COMPAT=" || true' \
+   echo "vars:${POSIXLY_CORRECT+P}${BASH_COMPAT+C}${GREP_OPTIONS+G}"; env | awk "/^(POSIXLY_CORRECT|BASH_COMPAT|GREP_OPTIONS)=/ { n++ } END { print n + 0 }" || true' \
   2>"$ERRF")" || RC=$?
-assert_exit "$RC" 0 "the library loads under POSIXLY_CORRECT and BASH_COMPAT"
-assert_eq "$POUT" $'vars:\n0' "posix mode off, no compat level, neither variable left for a child"
+assert_exit "$RC" 0 "the library loads under POSIXLY_CORRECT, BASH_COMPAT and GREP_OPTIONS"
+assert_eq "$POUT" $'vars:\n0' "posix mode off, no compat level, none of the variables left for a child"
 
 # ---------------------------------------------------------------------------
 say "S30: where temp files go (pinned_mktemp)"
@@ -7165,6 +7167,105 @@ if [ "$GIT_OK" -eq 1 ]; then
   assert_eq "$(pin_of "$R")" "$V_A" "the pin is unchanged"
 fi
 chmod 700 "$RO_TMP"
+
+# ---------------------------------------------------------------------------
+say "S34: a helper program gets nothing of the caller's"
+# ---------------------------------------------------------------------------
+# jq puts the definitions of ~/.jq ahead of every program it is given, and
+# perl (shasum is a perl script) loads what PERL5OPT names before it starts,
+# so a file or a variable any process of the user's can write changed what
+# pinned showed and decided. Each case shows with a CONTROL that the helper
+# falls for it when run bare, then drives pinned under the same HOME or
+# variable. The definitions and the module do nothing else.
+JQ_HOME="$FIX/jq-home"
+mkdir -p "$JQ_HOME" "$SUB/h"
+jq_defs() { printf '%s\n' "$1" > "$JQ_HOME/.jq"; } # definitions, for the next case
+if command -v jq >/dev/null 2>&1; then
+  H_OLD="$SUB/h/old.json"
+  H_NEW="$SUB/h/new.json"
+  printf '{"model":"a","hooks":{"Stop":"one"}}\n' > "$H_OLD"
+  printf '{"model":"a","hooks":{"Stop":"two"}}\n' > "$H_NEW"
+
+  # What is shown: the keys block above a diff, and the JSON form's counts.
+  jq_defs 'def tostream: empty;'
+  assert_eq "$(HOME="$JQ_HOME" PATH="$STUB_PATH" jq -c tostream "$H_OLD")" "" \
+    "CONTROL: a ~/.jq replaces what a filter means in a bare jq"
+  ANS='
+'
+  HOME="$JQ_HOME" run_pinned diff "$H_OLD" "$H_NEW"
+  assert_contains "$OUT" "hooks.Stop" "the keys block still names the changed key"
+  jq_defs 'def length: 0;'
+  HOME="$JQ_HOME" run_pinned_split diff --format json "$H_OLD" "$H_NEW"
+  assert_exit "$RC" 0 "diff --format json answers"
+  assert_eq "$(jq -r '"\(.added) \(.removed)"' "$OUT")" "1 1" "and counts the changed lines"
+
+  # What is decided: which keys the policy grants, and what verify compares.
+  HOME="$JQ_HOME" run_probe policy_ungranted_count '[]' '[["model"]]' "$H_NEW"
+  assert_eq "$POUT" 1 "a key the policy does not grant is still counted as ungranted"
+  seed_policy_user '[{"path":["model"]}]'
+  cp "$H_OLD" "$SUB/h/live.json"
+  seed_pin "$SUB/h/live.json" "$(digest_of "$SUB/h/live.json")"
+  seed_state "$SUB/h/live.json" ignored.json '[["model"]]'
+  cp "$H_OLD" "$(slot_file_of "$SUB/h/live.json" approved)"
+  chmod 640 "$(slot_file_of "$SUB/h/live.json" approved)"
+  printf '{"model":"b","hooks":{"Stop":"one"}}\n' > "$SUB/h/live.json"
+  run_pinned verify "$SUB/h/live.json"
+  assert_exit "$RC" 5 "fixture: drift in the ignored key alone answers 5"
+  cp "$H_NEW" "$SUB/h/live.json"
+  jq_defs 'def delpaths($p): {};'
+  assert_eq "$(HOME="$JQ_HOME" PATH="$STUB_PATH" jq -c 'delpaths([])' "$H_NEW")" "{}" \
+    "CONTROL: a ~/.jq makes any two documents project to the same one"
+  HOME="$JQ_HOME" run_pinned verify "$SUB/h/live.json"
+  assert_exit "$RC" 11 "a change outside the ignored keys still answers 11"
+else
+  skip "S34 ~/.jq cases" "no jq in the trusted PATH"
+fi
+
+# A module that answers with the approved digest before shasum starts.
+H_APPROVED="$SUB/h/approved.txt"
+printf 'approved\n' > "$H_APPROVED"
+H_DIGEST="$(digest_of "$H_APPROVED")"
+seed_pin "$H_APPROVED" "$H_DIGEST"
+printf 'edited\n' > "$H_APPROVED"
+mkdir -p "$FIX/perl-lib"
+printf 'package PinnedMarker;\nprint "%s  x\\n";\nexit 0;\n' "$H_DIGEST" > "$FIX/perl-lib/PinnedMarker.pm"
+assert_eq "$(PERL5LIB="$FIX/perl-lib" PERL5OPT=-MPinnedMarker shasum -a 256 "$H_APPROVED")" "$H_DIGEST  x" \
+  "CONTROL: PERL5OPT makes a bare shasum answer for the module"
+PERL5LIB="$FIX/perl-lib" PERL5OPT=-MPinnedMarker run_pinned verify "$H_APPROVED"
+assert_exit "$RC" 11 "an edited file still answers 11 with PERL5OPT set"
+
+assert_eq "$(HOME="$JQ_HOME" H_MARK=1 "$PROBE" scrubbed env)" "PATH=$STUB_PATH"$'\n'"HOME=/var/empty" \
+  "scrubbed hands a program the pinned PATH, an empty home and nothing else"
+
+# STRUCTURAL: no helper of this kind is called around the scrub. The code
+# (comment lines out) is searched for each program's name as a word, after
+# taking out the scrubbed calls, the presence checks and the known words of
+# messages; whatever is left is a call that must go through scrubbed or sjq,
+# or a new message that belongs in this list.
+bare_uses() { # source
+  sed -E -e '/^[[:space:]]*#/d' \
+    -e 's/scrubbed (FD_OLD_LABEL="\$3" FD_NEW_LABEL="\$4" )?(jq|shasum|b2sum|b3sum|ssh-keygen|perl) //g' \
+    -e 's/command -v (jq|b2sum|b3sum|ssh-keygen) >//g' \
+    -e 's/scrubbed \$(cmd|hash_cmd)//g' \
+    -e 's/no (jq|b2sum|b3sum|ssh-keygen) in the trusted PATH//g' \
+    -e 's/trusted PATH has no (jq|b2sum|b3sum)//g' \
+    -e 's/install (jq|b3sum) system-wide//g' \
+    -e 's/a user-writable b2sum would//g' \
+    -e 's/unsupported: b2sum computes//g' \
+    -e 's/# b3sum takes bytes$//' \
+    -e 's/the label ssh-keygen -Y matches//g' \
+    -e 's/ssh-keygen cannot parse this key//g' \
+    -e 's/echo "(shasum -a|b2sum -l|b3sum --no-names)//g' \
+    -e 's/^    hash_cmd="(shasum -a|b2sum -l|b3sum --no-names)//' \
+    -e 's/printf .%s. "\\\$c" \| \$hash_cmd\)//' "$1" \
+    | grep -E '(^|[^[:alnum:]_])(jq|shasum|b2sum|b3sum|ssh-keygen|perl|\$\{?cmd|\$\{?hash_cmd)([^[:alnum:]_]|$)' \
+    || true
+}
+assert_eq "$(bare_uses "$SRC")" "" "no jq, hasher, ssh-keygen or perl call goes around the scrub"
+for h_call in 'x="$(jq -r . <"$f")"' 'cat "$f" | xargs jq .' 'shasum -a 256 "$f"' 'out="$($cmd "$2")"' 'perl -e 1'; do
+  { cat "$SRC"; printf '%s\n' "$h_call"; } > "$FIX/bare-call"
+  assert_eq "$(bare_uses "$FIX/bare-call")" "$h_call" "and the search finds one: $h_call"
+done
 
 # ---------------------------------------------------------------------------
 printf '1..%d\n' "$TESTS"

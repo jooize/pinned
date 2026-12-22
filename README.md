@@ -512,6 +512,17 @@ Approval history: `log show --predicate 'eventMessage CONTAINS "pinned:"'`
   one constant shows an empty diff for a commit that changed everything
   -- and it executes during rendering, which for a tool that elevates
   before diffing means as root.
+- A helper program gets nothing of yours either. jq puts the definitions
+  in `~/.jq` ahead of every program it is given, and they win over its
+  own, even for `==`. perl, which `shasum` is written in, loads the modules
+  `PERL5OPT` names before it starts. Any process running as you can write
+  both, and one line there could rename a key in a summary, make two
+  different files compare as equal, or answer for a changed file with the
+  digest you approved. So jq, the hashers and `ssh-keygen` run with an
+  empty environment, pinned's own PATH and `/var/empty` as their home, as
+  git, perl and less do, and `GREP_OPTIONS` is cleared at the start. Your
+  own `~/.jq` is never read here. The one exception is `pinned sign`, where
+  git reads your configuration on purpose: it names your signing key.
 - `pinned show <file>` extends the same idea past git, for content
   that is gated by hash rather than by rev (e.g. a hook wired into a
   hash-checked settings file). The security-relevant act is the read:

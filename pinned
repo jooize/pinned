@@ -211,7 +211,9 @@
 # mode) and BASH_COMPAT (a compatibility level, 5.x), so the line below,
 # the first command in the file, clears both for this script and for every
 # child it starts (measured the same way on both versions).
-unset POSIXLY_CORRECT BASH_COMPAT; set +o posix
+# It clears GREP_OPTIONS as well: macOS's grep adds the options it holds to
+# every call, and -v there turns each grep's answer around.
+unset POSIXLY_CORRECT BASH_COMPAT GREP_OPTIONS; set +o posix
 export PATH=/usr/bin:/bin:/usr/sbin:/sbin
 
 set -euo pipefail
@@ -678,6 +680,35 @@ require_root() {
   [ -n "$inv" ] || { echo "$1 must be invoked via sudo" >&2; exit 1; }
 }
 
+# ---- scrubbed helpers ------------------------------------------------------
+
+# Run a helper program with nothing of the caller's in play: env -i, the
+# pinned PATH, and /var/empty as its home. Some helpers load code or options
+# before they do what they were asked, from a file in the home directory or
+# from a variable, and any process running as the user can write both:
+#   jq       puts the definitions in ~/.jq ahead of every program it is given
+#            and they win over its own, so one line there changes which keys
+#            a summary names, which keys the policy grants and what verify
+#            compares
+#   shasum   is a perl script, and perl loads the modules PERL5OPT and
+#            PERL5LIB name before its first line, so one can answer with the
+#            digest the record holds for a file that has changed
+#   perl     itself, which draws every diff and escapes every shown value
+# sudo clears such variables by default, but passes HOME to the root side
+# where sudoers keeps it. HOME is set, not dropped: what a program reads
+# without one is its own choice.
+#
+# EVERY helper of that kind goes through here or carries the same scrub
+# with what it needs named (sgit, file_diff_git, page).
+# Deliberately outside: sign's git, which reads the user's signing setup.
+# The harness fails on a call that goes around it.
+scrubbed() { # [NAME=value...] <program> [args...]
+  env -i PATH="$PATH" HOME=/var/empty "$@"
+}
+
+# The ONLY way to run jq in this script.
+sjq() { scrubbed jq "$@"; }
+
 # ---- scrubbed git ----------------------------------------------------------
 
 # git resolved from the pinned PATH above (root-owned dirs only), so a
@@ -801,7 +832,7 @@ page() {
 # a line of any length -- which awk cannot do portably (BWK awk ends a record
 # at NUL, and what %c prints for a byte differs between awks). Perl is
 # already in the runtime closure: shasum, which hashes every sha256 record,
-# is a perl script on macOS and in nixpkgs alike. It runs under env -i, the
+# is a perl script on macOS and in nixpkgs alike. It runs scrubbed, the
 # way sgit runs git, so no PERL5OPT or PERL5LIB in the caller's environment
 # reaches it, and the program loads no module, so nothing is read from @INC.
 # Bytes in, bytes out: perl consults no locale unless told to, so the output
@@ -966,7 +997,7 @@ UNTRUSTED_PL='
   close STDOUT or exit 1;
 '
 untrusted_pl() { # <mode> [open-SGR close-SGR] -- raw bytes on stdin, escaped text on stdout
-  env -i PATH="$PATH" perl -e "$UNTRUSTED_PL" -- "$@"
+  scrubbed perl -e "$UNTRUSTED_PL" -- "$@"
 }
 untrusted_escape() { # [open-SGR close-SGR] -- the field mode, one line or many
   untrusted_pl field "${1:-}" "${2:-}"
@@ -1732,9 +1763,9 @@ diff_shape() {
 json_keys_changed() { # <old> <new> -> "<added>\t<removed>\t<key>" rows
   local old="$1" new="$2"
   command -v jq >/dev/null 2>&1 || return 1
-  jq -e . "$old" >/dev/null 2>&1 || return 1
-  jq -e . "$new" >/dev/null 2>&1 || return 1
-  jq -nr --slurpfile old "$old" --slurpfile new "$new" '
+  sjq -e . "$old" >/dev/null 2>&1 || return 1
+  sjq -e . "$new" >/dev/null 2>&1 || return 1
+  sjq -nr --slurpfile old "$old" --slurpfile new "$new" '
     def leaves($side):
       .[] | tostream | select(length == 2)
       | {p: (.[0] | map(if type == "number" then null else . end)),
@@ -1863,7 +1894,7 @@ json_line_paths() { # <file> <tag> -> "<tag>\t<line>\t<component>..." rows
   # Control characters are neutralised so one parser event stays one
   # tab-separated line: a JSON key may DECODE to a string holding a tab or a
   # newline, and a label is display, not data.
-  jq -j --stream --arg t "$2" '
+  sjq -j --stream --arg t "$2" '
     [input_line_number, .[0]]
     | $t + "\t" + (.[0] | tostring)
       + (.[1] | map("\t" + (if type == "number" then "[]"
@@ -2157,7 +2188,7 @@ highlight_ok() {
   case "$1" in
     highlight_json)
       command -v jq >/dev/null 2>&1 || return 1
-      jq -e . >/dev/null 2>&1 || return 1
+      sjq -e . >/dev/null 2>&1 || return 1
       ;;
   esac
 }
@@ -2264,7 +2295,7 @@ print_end_rule() {
 # first 8000 bytes for a NUL, so a NUL past them reaches the text diff raw,
 # and awk ends a line there -- `ab<NUL>cd` came out as `ab`, the rest of the
 # line gone before the escaper could show it. Perl reads bytes and keeps
-# every one. It runs under env -i, as the escaper does, so no PERL5OPT or
+# every one. It runs scrubbed, as the escaper does, so no PERL5OPT or
 # PERL5LIB reaches it, and loads no module.
 #
 # FAIL CLOSED: git answers 1 both for "different" and for some errors (a
@@ -2314,7 +2345,7 @@ file_diff_git() { # <old-frozen> <new-frozen> <old-label> <new-label>
     -c attr.tree=4b825dc642cb6eb9a060e54bf8d69288fbee4904 \
     -c core.fsmonitor=false \
     diff --no-index --no-color --no-ext-diff --no-textconv -U1 -- "$_a" "$_b" \
-    | env -i PATH="$PATH" FD_OLD_LABEL="$3" FD_NEW_LABEL="$4" perl -e "$FILE_DIFF_PL"
+    | scrubbed FD_OLD_LABEL="$3" FD_NEW_LABEL="$4" perl -e "$FILE_DIFF_PL"
   _st="${PIPESTATUS[0]}:${PIPESTATUS[1]}"
   [ "$_st" = 0:0 ] || [ "$_st" = 1:1 ]
 }
@@ -3477,7 +3508,8 @@ hash_file() {
   local cmd out
   cmd="$(algo_hash_cmd "$1")" || return 1
   require_hasher "$1" || return 1
-  out="$($cmd "$2")" || return 1
+  # shellcheck disable=SC2086  # the program and its options, words of our own
+  out="$(scrubbed $cmd "$2")" || return 1
   printf '%s\n' "${out%% *}"
 }
 
@@ -3817,7 +3849,7 @@ ign_paths_json() {
 # Display only: a key containing a dot renders ambiguously here and is
 # still stored, compared and enforced exactly.
 ign_display() {
-  printf '%s' "$1" | jq -r 'map(join(".")) | join(", ")'
+  printf '%s' "$1" | sjq -r 'map(join(".")) | join(", ")'
 }
 
 # Read + validate a slot's ignored-key declaration into IGN_PATHS (the
@@ -3852,7 +3884,7 @@ read_ignored_paths() {
   esac
   verify_record_file "$found" || return 2
   require_jq "reading $found" || return 2
-  if ! jq -e 'type == "array"
+  if ! sjq -e 'type == "array"
               and all(.[]; type == "array" and length > 0
                            and all(.[]; type == "string"))' \
        <"$found" >/dev/null 2>&1; then
@@ -3860,11 +3892,11 @@ read_ignored_paths() {
     echo '        the shape is a JSON array of nonempty arrays of strings, e.g. [["model"],["statusLine","command"]]' >&2
     return 2
   fi
-  [ "$(jq 'length' <"$found")" -gt 0 ] || {
+  [ "$(sjq 'length' <"$found")" -gt 0 ] || {
     refused "it declares no keys, and an empty declaration tolerates nothing: $found"
     return 2
   }
-  IGN_PATHS="$(jq -c . <"$found")" || return 2
+  IGN_PATHS="$(sjq -c . <"$found")" || return 2
   return 0
 }
 
@@ -3900,7 +3932,7 @@ restate_gaps() {
   if [ "$ign_stated" -eq 0 ] && slot_declares_ignore "$slot"; then
     if read_ignored_paths "$slot" 2>/dev/null \
        && keys="$(ign_display "$IGN_PATHS")" \
-       && flags="$(printf '%s' "$IGN_PATHS" | jq -r 'map("--ignore-json-key " + join(".")) | join(" ")')"; then
+       && flags="$(printf '%s' "$IGN_PATHS" | sjq -r 'map("--ignore-json-key " + join(".")) | join(" ")')"; then
       echo "          ignored keys: $keys"
       echo "            keep: $flags"
     else
@@ -4032,13 +4064,13 @@ read_policy_file() {
   verify_record_file "$f" || return 2
   verify_ancestry "$f" || return 2
   require_jq "reading $f" || return 2
-  jq -e "$POLICY_VALID" <"$f" >/dev/null 2>&1 || {
+  sjq -e "$POLICY_VALID" <"$f" >/dev/null 2>&1 || {
     refused "the $label is not a valid ignorable policy: $f"
     echo '        (a JSON array of {"path":["a","b"],"under":"/abs/prefix"};' >&2
     echo '        "under" is optional and means everywhere; no other keys)' >&2
     return 2
   }
-  POLICY_JSON="$(jq -c . <"$f")" || return 2
+  POLICY_JSON="$(sjq -c . <"$f")" || return 2
   return 0
 }
 
@@ -4068,7 +4100,7 @@ load_policy() {
   if [ -z "$POL_MACHINE" ]; then
     POL_EFF="$POL_USER"
   else
-    POL_EFF="$(jq -c -n --argjson m "$POL_MACHINE" --argjson u "$POL_USER" \
+    POL_EFF="$(sjq -c -n --argjson m "$POL_MACHINE" --argjson u "$POL_USER" \
       "$POLICY_JQ"'[ $u[] as $e
                      | select(any($m[]; .path == $e.path and covers_scope(.under; $e.under)))
                      | $e ]')" || return 1
@@ -4080,7 +4112,7 @@ load_policy() {
 # for the path $3? Counted structurally (never by counting output lines: a
 # key may contain a newline), because this number is a trust decision.
 policy_ungranted_count() {
-  jq -n --argjson e "$1" --argjson d "$2" --arg f "$3" \
+  sjq -n --argjson e "$1" --argjson d "$2" --arg f "$3" \
     "$POLICY_JQ"'[ $d[] as $p
                    | select([ $e[] | select(.path == $p and covers_path(.under; $f)) ] | length == 0) ]
                  | length'
@@ -4088,7 +4120,7 @@ policy_ungranted_count() {
 
 # The same set, dotted, one per line -- for the human-readable refusal.
 policy_ungranted() {
-  jq -r -n --argjson e "$1" --argjson d "$2" --arg f "$3" \
+  sjq -r -n --argjson e "$1" --argjson d "$2" --arg f "$3" \
     "$POLICY_JQ"'$d[] as $p
                  | select([ $e[] | select(.path == $p and covers_path(.under; $f)) ] | length == 0)
                  | ($p | join("."))'
@@ -4100,7 +4132,7 @@ policy_ungranted() {
 # entries cover the path, the NARROWEST is reported: that is the one worth
 # reading, since it says how far the tolerance actually reaches.
 policy_grants() {
-  jq -r -n --argjson e "$1" --argjson d "$2" --arg f "$3" \
+  sjq -r -n --argjson e "$1" --argjson d "$2" --arg f "$3" \
     "$POLICY_JQ"'$d[] as $p
                  | [ $e[] | select(.path == $p and covers_path(.under; $f)) | (.under // "") ] as $m
                  | ($p | join(".")) + "\t"
@@ -4185,12 +4217,12 @@ json_projectable() {
     say_err "note: it holds NUL bytes, so it is not comparable as JSON (the byte-exact verdict stands): " "$side"
     return 1
   fi
-  if [ "$(jq -s 'length' <"$f" 2>/dev/null)" != 1 ]; then
+  if [ "$(sjq -s 'length' <"$f" 2>/dev/null)" != 1 ]; then
     say_err "note: not exactly one JSON document (the byte-exact verdict stands): " "$side"
     return 1
   fi
-  n_raw="$(jq --stream -c . <"$f" 2>/dev/null | wc -l)"
-  n_canon="$(jq -c . <"$f" 2>/dev/null | jq --stream -c . 2>/dev/null | wc -l)"
+  n_raw="$(sjq --stream -c . <"$f" 2>/dev/null | wc -l)"
+  n_canon="$(sjq -c . <"$f" 2>/dev/null | sjq --stream -c . 2>/dev/null | wc -l)"
   if [ "$n_raw" -lt 1 ] || [ "$n_raw" -ne "$n_canon" ]; then
     refused "duplicate object keys, and parsers disagree on which one wins: " "$side"
     echo "        so no structural comparison of it can be trusted (the byte-exact verdict stands)" >&2
@@ -4273,8 +4305,8 @@ ignored_keys_match() {
   # Project and canonicalize IDENTICALLY on both sides (-S sorts keys, -c
   # compacts), then compare bytes: key order and whitespace are not what
   # this comparison is about, the remaining VALUES are.
-  pa="$(jq -S -c --argjson p "$paths" 'delpaths($p)' <"$approved" 2>/dev/null)" || return 1
-  pb="$(jq -S -c --argjson p "$paths" 'delpaths($p)' <"$live" 2>/dev/null)" || return 1
+  pa="$(sjq -S -c --argjson p "$paths" 'delpaths($p)' <"$approved" 2>/dev/null)" || return 1
+  pb="$(sjq -S -c --argjson p "$paths" 'delpaths($p)' <"$live" 2>/dev/null)" || return 1
   if [ -z "$pa" ] || [ "$pa" != "$pb" ]; then
     say_err "note: differences remain outside the declared ignored keys: " "$(ign_display "$paths")"
     return 1
@@ -4283,7 +4315,7 @@ ignored_keys_match() {
   # to care. A key whose value is unchanged is not reported; a key missing
   # on one side and present on the other IS a difference. getpath refuses
   # to index a non-object, so both reads are guarded.
-  jq -n -r --argjson p "$paths" \
+  sjq -n -r --argjson p "$paths" \
      --slurpfile a "$approved" --slurpfile b "$live" '
     $p[] as $path
     | (try ($a[0] | getpath($path)) catch "unreadable") as $va
@@ -4480,7 +4512,7 @@ do_setup() {
   #    silently on mismatch -- integrity check lives in sudo, not in us.
   local sudoers_target sudoers_line digest tmp
   sudoers_target=/etc/sudoers.d/pinned
-  digest="$(shasum -a 256 "$target" | awk '{print $1}')"
+  digest="$(scrubbed shasum -a 256 "$target" | awk '{print $1}')"
   sudoers_line="$inv ALL=(root) sha256:$digest ${target}"
   if [ -f "$sudoers_target" ] && grep -qF "$sudoers_line" "$sudoers_target"; then
     echo "sudoers digest current: $sudoers_target"
@@ -5113,7 +5145,7 @@ case "$action" in
                  && read_ignored_paths "$pv_slot" 2>/dev/null; then
                 pv_typed="[]"
                 [ -z "${rf_keys[$pv_i]}" ] || pv_typed="$(ign_paths_json "${rf_keys[$pv_i]}")"
-                if pv_json="$(jq -c -n --argjson a "$IGN_PATHS" --argjson b "$pv_typed" '$a + ($b - $a)' 2>/dev/null)" \
+                if pv_json="$(sjq -c -n --argjson a "$IGN_PATHS" --argjson b "$pv_typed" '$a + ($b - $a)' 2>/dev/null)" \
                    && ! policy_check_declaration "$POL_EFF" "$pv_json" "$pv_p"; then
                   echo "        a kept key lost its grant: list the keys to keep without --keep, or --ignore-none" >&2
                   exit 1
@@ -6529,7 +6561,7 @@ do_approve_files() {
       ign_json="$(ign_paths_json "$ign")"
     fi
     if [ -n "$kept_ign" ]; then
-      ign_json="$(jq -c -n --argjson a "$kept_ign" --argjson b "${ign_json:-[]}" '$a + ($b - $a)')" || exit 1
+      ign_json="$(sjq -c -n --argjson a "$kept_ign" --argjson b "${ign_json:-[]}" '$a + ($b - $a)')" || exit 1
     fi
     if [ -n "$ign_json" ]; then
       if ! policy_check_declaration "$POL_EFF" "$ign_json" "$path"; then
@@ -6746,7 +6778,7 @@ EOF
         [ -z "$itail" ] || printf '            %s%s%s\n' "$C_DIM" "$itail" "$C_OFF"
         ign_lead="          "
       done <<EOF
-$(jq -r -n --argjson o "$ign_old" --argjson n "$ign_new" '
+$(sjq -r -n --argjson o "$ign_old" --argjson n "$ign_new" '
     ($o[] as $k | [(if any($n[]; . == $k) then " " else "-" end), ($k | join("."))]),
     ($n[] as $k | select(any($o[]; . == $k) | not) | ["+", ($k | join("."))])
     | @tsv')
@@ -8585,7 +8617,7 @@ LIST_JSON='
 
 # The JSON document for whatever "$@" prints with list_json_entry.
 list_json() { # command [args...]
-  { "$@"; printf 'end'; } | jq -Rs "$LIST_JSON"
+  { "$@"; printf 'end'; } | sjq -Rs "$LIST_JSON"
 }
 
 
@@ -9186,7 +9218,8 @@ do_show() {
     esac
   fi
 
-  hash="$(printf '%s' "$content" | $hash_cmd)" || { echo "hashing failed" >&2; exit 1; }
+  # shellcheck disable=SC2086  # as in hash_file
+  hash="$(printf '%s' "$content" | scrubbed $hash_cmd)" || { echo "hashing failed" >&2; exit 1; }
   hash="${hash%% *}"
   [ -n "$hash" ] || { echo "hashing failed" >&2; exit 1; }
 
@@ -9379,7 +9412,7 @@ diff_json() { # <old> <new> <old-frozen> <new-frozen>
       exit 1
     }
   fi
-  doc="$(jq -MRs --arg old "$1" --arg new "$2" "$DIFF_JSON" <"$recs")" || {
+  doc="$(sjq -MRs --arg old "$1" --arg new "$2" "$DIFF_JSON" <"$recs")" || {
     refused "cannot write the diff as JSON"
     exit 1
   }
@@ -9563,7 +9596,7 @@ is_keytype() {
 
 key_fingerprint() {
   # $1 = keytype, $2 = base64 blob. Echoes ssh-keygen's fingerprint line.
-  printf '%s %s\n' "$1" "$2" | ssh-keygen -lf /dev/stdin
+  printf '%s %s\n' "$1" "$2" | scrubbed ssh-keygen -lf /dev/stdin
 }
 
 do_signer() {
@@ -9889,7 +9922,7 @@ do_ignorable() {
 
   local path_json dup scope_disp new_json answer covered=1
   path_json="$(ign_key_path_json "$key")"
-  dup="$(jq -n --argjson e "$POL_USER" --argjson p "$path_json" --arg u "$under" \
+  dup="$(sjq -n --argjson e "$POL_USER" --argjson p "$path_json" --arg u "$under" \
     '[ $e[] | select(.path == $p and ((.under // "") == $u)) ] | length')"
   if [ -n "$under" ]; then scope_disp="under $under"; else scope_disp="everywhere"; fi
   local scope_err
@@ -9903,10 +9936,10 @@ do_ignorable() {
       echo "        a second identical entry would say nothing new; the entries are listed by: pinned ignorable list" >&2
       exit 1
     }
-    new_json="$(jq -n --argjson e "$POL_USER" --argjson p "$path_json" --arg u "$under" \
+    new_json="$(sjq -n --argjson e "$POL_USER" --argjson p "$path_json" --arg u "$under" \
       '$e + [ if $u == "" then {path: $p} else {path: $p, under: $u} end ]')" || exit 1
     if [ -n "$POL_MACHINE" ]; then
-      covered="$(jq -n --argjson m "$POL_MACHINE" --argjson p "$path_json" --arg u "$under" \
+      covered="$(sjq -n --argjson m "$POL_MACHINE" --argjson p "$path_json" --arg u "$under" \
         "$POLICY_JQ"'[ $m[]
                        | select(.path == $p
                                 and covers_scope(.under; (if $u == "" then null else $u end))) ]
@@ -9920,7 +9953,7 @@ do_ignorable() {
       echo "        listed by: pinned ignorable list" >&2
       exit 1
     }
-    new_json="$(jq -n --argjson e "$POL_USER" --argjson p "$path_json" --arg u "$under" \
+    new_json="$(sjq -n --argjson e "$POL_USER" --argjson p "$path_json" --arg u "$under" \
       '[ $e[] | select((.path == $p and ((.under // "") == $u)) | not) ]')" || exit 1
   fi
 
@@ -9989,7 +10022,7 @@ do_ignorable() {
 # One entry per line: dotted key, then the scope it is granted in.
 policy_print_entries() { # $1 = a policy array
   local k sc
-  if [ "$(printf '%s' "$1" | jq 'length')" -eq 0 ]; then
+  if [ "$(printf '%s' "$1" | sjq 'length')" -eq 0 ]; then
     printf '  %s(no entries)%s\n' "$C_DIM" "$C_OFF"
     return
   fi
@@ -10000,7 +10033,7 @@ policy_print_entries() { # $1 = a policy array
       *)   printf '  %s%-24s%s under %s\n' "$C_CYN" "$k" "$C_OFF" "$sc" ;;
     esac
   done <<EOF
-$(printf '%s' "$1" | jq -r '.[] | (.path | join(".")) + "\t" + (.under // "*")')
+$(printf '%s' "$1" | sjq -r '.[] | (.path | join(".")) + "\t" + (.under // "*")')
 EOF
 }
 

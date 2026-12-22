@@ -44,6 +44,25 @@ add/remove ceremonies self-elevate the same way; their
 .B list
 forms, like every reading verb, run unprivileged.
 .PP
+Helper programs whose answer is shown or decided on
+.RB ( jq ,
+the hashers,
+.BR ssh\-keygen ,
+.BR git ,
+.BR perl ,
+.BR less )
+run with an empty environment and
+.I /var/empty
+as their home, so nothing of the caller's reaches them: no
+.IR ~/.jq ,
+no
+.BR PERL5OPT ,
+no
+.IR ~/.gitconfig .
+Only
+.B sign
+lets git read your configuration, which names your signing key.
+.PP
 .B The pre\-sudo handoff.
 Every self-elevating verb discloses the exact command it is about to
 hand to
@@ -1509,6 +1528,8 @@ diffs, readable by root alone and removed at exit.
 Verbs that run as you make theirs in
 .B TMPDIR
 when it is set.
+When it cannot be made, the verb exits 1 and names the directory that
+refused, never the file it was about to read.
 .TP
 .I /etc/sudoers.d/pinned
 Digest-pinned sudo grant, written by
