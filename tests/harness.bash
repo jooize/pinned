@@ -6600,11 +6600,12 @@ assert_exit "$RC" 0 "the library loads under POSIXLY_CORRECT and BASH_COMPAT"
 assert_eq "$POUT" $'vars:\n0' "posix mode off, no compat level, neither variable left for a child"
 
 # ---------------------------------------------------------------------------
-say "S30: temp files honor TMPDIR (pinned_mktemp)"
+say "S30: where temp files go (pinned_mktemp)"
 # ---------------------------------------------------------------------------
 # macOS's mktemp ignores TMPDIR for a bare call and uses the per-user temp
 # folder, which a sandbox can close (Claude Code's Bash sandbox does), so
-# pinned passes its own template under TMPDIR. A REGRESSION case: a
+# pinned passes its own template under TMPDIR. Root never follows TMPDIR: its
+# files go to /tmp, as does anyone's with TMPDIR unset. A REGRESSION case: a
 # sandboxed `verify --emit` failed with "mkdtemp failed on /var/folders/...". Driven
 # through the PROBE: real files in a fixture TMPDIR, then a stub mktemp first
 # on PATH that prints its argv, for each branch. EUID is read-only, so root
@@ -6625,14 +6626,12 @@ case "$POUT" in
                     else fail "it is a directory under TMPDIR, no doubled slash" "not a directory: $POUT"; fi ;;
   *) fail "it is a directory under TMPDIR, no doubled slash" "got: '$POUT'" "want: $TMPD/pinned.*" ;;
 esac
-# Unset, the bare call stands and goes wherever the platform's mktemp
-# puts it: on macOS the per-user temp folder, which the sandbox closes.
 RC=0; POUT="$(env -u TMPDIR "$PROBE" pinned_mktemp 2>"$ERRF")" || RC=$?
 if [ "$RC" -eq 0 ] && [ -f "$POUT" ]; then
   ok "a temp file is made with TMPDIR unset"
   rm -f -- "$POUT"
 elif grep -q 'Operation not permitted' "$ERRF"; then
-  skip "a temp file is made with TMPDIR unset" "the sandbox closes the per-user temp folder; run sandbox-off"
+  skip "a temp file is made with TMPDIR unset" "the sandbox closes /tmp; run sandbox-off"
 else
   fail "a temp file is made with TMPDIR unset" "exit $RC, out '$POUT'" "$(cat "$ERRF")"
 fi
@@ -6658,14 +6657,14 @@ assert_eq "$POUT" "mktemp [$TMPD/pinned.XXXXXXXX]" "TMPDIR set: the template is 
 mkt_argv "$PROBE" TMPDIR="$TMPD" -- -d
 assert_eq "$POUT" "mktemp [-d] [$TMPD/pinned.XXXXXXXX]" "TMPDIR set: -d comes before the template"
 mkt_argv "$PROBE" -u TMPDIR -- -d
-assert_eq "$POUT" "mktemp [-d]" "TMPDIR unset: the bare call"
+assert_eq "$POUT" "mktemp [-d] [/tmp/pinned.XXXXXXXX]" "TMPDIR unset: the template is under /tmp"
 mkt_argv "$PROBE" TMPDIR= --
-assert_eq "$POUT" "mktemp" "TMPDIR empty: the bare call"
+assert_eq "$POUT" "mktemp [/tmp/pinned.XXXXXXXX]" "TMPDIR empty: the template is under /tmp"
 
 ROOTLIB="$FIX/root-lib.bash"
-sed 's/^  if \[ -n "\$base" \] && \[ "\$EUID" -ne 0 \]; then$/  if [ -n "$base" ] \&\& [ 0 -ne 0 ]; then/' \
+sed 's/^  if \[ "\$EUID" -ne 0 \] && \[ -n "\${TMPDIR:-}" \]; then /  if [ 0 -ne 0 ] \&\& [ -n "${TMPDIR:-}" ]; then /' \
   "$LIB" > "$ROOTLIB"
-grep -q '^  if \[ -n "\$base" \] && \[ 0 -ne 0 \]; then$' "$ROOTLIB" || {
+grep -q '^  if \[ 0 -ne 0 \] && \[ -n "\${TMPDIR:-}" \]; then ' "$ROOTLIB" || {
   bail "ROOT SED FAILED: pinned_mktemp's EUID test did not land in the library copy"
 }
 cat > "$FIX/root-probe" <<EOF
@@ -6679,7 +6678,7 @@ args=("\$@")
 EOF
 chmod 755 "$FIX/root-probe"
 mkt_argv "$FIX/root-probe" TMPDIR="$TMPD" -- -d
-assert_eq "$POUT" "mktemp [-d]" "as root, TMPDIR is ignored (the bare call)"
+assert_eq "$POUT" "mktemp [-d] [/tmp/pinned.XXXXXXXX]" "as root, TMPDIR is ignored and the template is under /tmp"
 
 # The helper is only worth something if every call site goes through it.
 assert_eq "$(grep -cE '\$\(mktemp( -d)?\)' "$SRC" || true)" 0 \

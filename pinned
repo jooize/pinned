@@ -3472,23 +3472,23 @@ canon_path() {
 
 # A new temp file, or with -d a directory; its path on stdout. Every call
 # that would be a bare mktemp comes here (a copy staged beside its target
-# names its own template). macOS's mktemp puts a bare call in the per-user
-# temp folder under /var/folders and ignores TMPDIR, and a sandbox can close
-# that folder while pointing TMPDIR at one it opens (Claude Code's Bash
-# sandbox does), so a bare call there fails. A template under TMPDIR makes
-# BSD and GNU mktemp land in the same place.
-# Root keeps the bare call. PROVISIONAL: a TMPDIR handed to a root process
-# can name a folder it does not own, where its temp files could be swapped;
-# sudo normally drops TMPDIR anyway, and Apple's default gives root its own
-# private per-user folder.
+# names its own template), because where a bare call lands depends on which
+# mktemp is on PATH and on TMPDIR.
+#
+# Root's go to /tmp, always, and never where TMPDIR says: a TMPDIR handed to
+# a root process can name a directory it does not own, whose owner could
+# swap what is in it. /tmp is root-owned and sticky, so nobody else can
+# rename or replace an entry root made there, mktemp makes it readable by
+# root alone, and a restart clears what a crash left behind.
+#
+# Anyone else's follow TMPDIR when it is set: there is no authority to
+# protect from the caller, and a sandbox can close every temp directory but
+# the one TMPDIR names (Claude Code's Bash sandbox does). macOS's mktemp
+# ignores TMPDIR for a bare call, so the template spells it out.
 pinned_mktemp() { # [-d]
-  local base="${TMPDIR:-}"
-  base="${base%/}"
-  if [ -n "$base" ] && [ "$EUID" -ne 0 ]; then
-    mktemp "$@" "$base/pinned.XXXXXXXX"
-  else
-    mktemp "$@"
-  fi
+  local base=/tmp
+  if [ "$EUID" -ne 0 ] && [ -n "${TMPDIR:-}" ]; then base="${TMPDIR%/}"; fi
+  mktemp "$@" "$base/pinned.XXXXXXXX"
 }
 
 # Private scratch for frozen copies (and the diffs drawn from them, see
