@@ -68,9 +68,10 @@
 # (a flake's git+file inputs, say) asks pinned by absolute path -- `pinned
 # rev`, `pinned signer path`, `pinned review` -- and never reads a slot.
 #
-# review runs root-owned code end to end: it resolves the rev to a hash, shows
-# the diff from the OBJECT STORE (scrubbed env, no user git config, no pager,
-# no hooks), and writes the approved hash to a root-owned pin file. Deploy
+# review runs root-owned code end to end: it fetches the rev into a VERIFIED
+# COPY in a private directory, resolves it there to a hash, shows the diff
+# from that copy (scrubbed env, no user or repo git config, no pager, no
+# hooks), and writes the approved hash to a root-owned pin file. Deploy
 # tooling builds git+file://<repo>?rev=<hash> and nothing else. The hash never
 # crosses a trust boundary in human hands.
 #
@@ -690,7 +691,7 @@ command -v git >/dev/null 2>&1 || {
   exit 1
 }
 
-# Run git against $repo with NOTHING attacker-influencable in play:
+# Run git against $sgit_dir with NOTHING attacker-influencable in play:
 # env -i (no GIT_* smuggling), no global/system config, repo-local config
 # neutralized where it matters (-c overrides, no pager, no fsmonitor daemon).
 # show/diff/rev-parse/log run no hooks; aliases can't shadow builtins.
@@ -1055,6 +1056,15 @@ shq_line() { # <var> <word>...
     _sl_out="${_sl_out:+$_sl_out }$_sl_q"
   done
   printf -v "$_sl_var" '%s' "$_sl_out"
+}
+
+# What git said on its way to a failure, on stderr, one line for each of its
+# own: it can quote names and paths out of a repository, so it is escaped.
+git_said() { # <git's output>
+  local _gs_l
+  while IFS= read -r _gs_l; do
+    [ -z "$_gs_l" ] || say_err "" "$_gs_l"
+  done <<<"$1"
 }
 
 # A body of third-party bytes (stdin) through the escaper in mode $1 (doc or
@@ -2393,7 +2403,16 @@ file_diff_show() { # <section rule text>
   print_end_rule diff "$FD_SHAPE"
 }
 
+# WHICH REPOSITORY sgit READS. sgit_dir names it, and there is no default:
+# resolve_repo leaves it empty, and a verb then opens either the verified
+# copy (copy_open, which says why there is one) or, to print orientation,
+# the user's repository (sgit_dir="$repo"). A read before that choice stops
+# the run, so a new verb cannot reach the user's repository by leaving a
+# line out. copy_dir is the copy open now, a bare repository: git is given it
+# as --git-dir, which it accepts under safe.bareRepository=explicit too.
+sgit_dir="" copy_dir=""
 sgit() {
+  local _at
   # Structural guard: any diff a human might read must carry --no-ext-diff
   # --no-textconv, so reaching for a rendering subcommand here is a bug, not a
   # style choice. Refuse loudly instead of silently rendering through an
@@ -2433,11 +2452,24 @@ sgit() {
         done ;;
     esac
   fi
+  [ -n "$sgit_dir" ] || {
+    echo "pinned: internal error -- a git read before its repository was chosen" >&2
+    exit 1
+  }
+  if [ "$sgit_dir" = "$copy_dir" ]; then
+    _at=(-C / --git-dir="$copy_dir")
+  else
+    _at=(-C "$sgit_dir")
+  fi
+  # EVERYTHING BELOW IS THE SECOND LAYER. A read of the verified copy meets
+  # none of these channels: the copy's config, refs and info/ files are
+  # pinned's own. The switches stay for the reads that go to the user's
+  # repository, and so that no single mistake reopens a channel.
+  #
   # safe.directory: running as root on a user-owned repo trips git's
   # ownership check, and env -i strips the SUDO_UID escape hatch git
-  # would use. Trust exactly $repo, from the command line (protected
-  # config). The check's job -- refusing attacker-planted repo config
-  # and hooks -- is already done here by scrubbing and hookless commands.
+  # would use. Trust exactly $sgit_dir, from the command line (protected
+  # config).
   # attr.tree=<empty tree>: attributes come from an EMPTY tree instead of the
   # working tree, so no .gitattributes -- committed or untracked -- can select a
   # diff driver, textconv filter, or clean/smudge filter for ANY subcommand.
@@ -2460,13 +2492,36 @@ sgit() {
   # then prints its deprecation hint on every run, and an absent file is
   # simply no grafts. Verified live on git 2.54: each channel honored by
   # default, each inert under its switch.
-  env -i PATH="$PATH" HOME=/var/empty \
+  # Two channels through the repo's own .git/config start a program (measured
+  # on git 2.56.1): a missing object is fetched from a promisor remote, whose
+  # config names the program to run, and log.showSignature makes `git log`
+  # check signatures with the configured one and print the result among the
+  # log's own lines. Both are off. What no switch closes: a clean filter
+  # chosen in info/attributes (work_tree_dirty), a signature checked by the
+  # configured program (verify-tag), and objects that are not what their ids
+  # say.
+  # TMPDIR: git's own temp files go to the private workdir once there is one.
+  env -i PATH="$PATH" HOME=/var/empty ${workdir:+"TMPDIR=$workdir"} \
     GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null \
-    GIT_NO_REPLACE_OBJECTS=1 \
+    GIT_NO_REPLACE_OBJECTS=1 GIT_NO_LAZY_FETCH=1 \
     GIT_GRAFT_FILE=/var/empty/no-grafts GIT_SHALLOW_FILE=/var/empty/no-shallow \
-    git -C "$repo" --no-pager -c safe.directory="$repo" \
+    git "${_at[@]}" --no-pager -c safe.directory="$sgit_dir" \
     -c attr.tree=4b825dc642cb6eb9a060e54bf8d69288fbee4904 \
-    -c core.fsmonitor=false -c core.pager=cat "$@"
+    -c core.fsmonitor=false -c core.pager=cat -c log.showSignature=false "$@"
+}
+
+# Does the user's work tree hold uncommitted changes? The one question the
+# verified copy cannot answer, and one root must not ask: to compare a file
+# git runs the clean filter that info/attributes and .git/config choose,
+# both writable by any process running as the user, and no switch covers
+# info/attributes. So it is asked as the user or not at all.
+work_tree_dirty() {
+  if [ "$EUID" -eq 0 ]; then
+    echo "pinned: internal error -- the work tree is not compared as root" >&2
+    exit 1
+  fi
+  ! sgit_dir="$repo" sgit_diff --quiet 2>/dev/null \
+    || ! sgit_dir="$repo" sgit_diff --cached --quiet 2>/dev/null
 }
 
 # FREE TEXT OUT OF A REPO IS NOT SAFE TO PRINT AS IT IS. A commit subject is
@@ -2778,19 +2833,18 @@ print_commit_range() {
 #
 # merge-base --is-ancestor is plumbing: it answers by EXIT CODE and renders
 # nothing, so no repo-local diff driver or textconv filter is in play. It
-# still goes through sgit (env -i, no global/system config, safe.directory
-# for the root-on-user-repo case) by giving $repo a local value -- one
-# hardened git path, whether or not the caller sits in a resolved-repo
-# context.
+# reads the graph of the repository the caller opened (sgit_dir): the
+# verified copy in a ceremony, where a commit's parents are the ones its own
+# bytes name, whatever a commit-graph file in the user's repository says.
 #
 # A rev git cannot reach (a pin the checkout gc'd away, a rewritten history)
 # makes both calls fail, which reads as "diverged": neither is provably an
 # ancestor of the other, so the ceremony refuses unless the human declares
 # it. Fail-closed is the only safe answer to "git cannot relate these".
 #
-# $1 = repo path, $2 = the pinned rev, $3 = the candidate rev.
+# $1 = the pinned rev, $2 = the candidate rev.
 ancestry_class() {
-  local repo="$1" old="$2" new="$3"
+  local old="$1" new="$2"
   if [ "$old" = "$new" ]; then printf 'equal'; return 0; fi
   if sgit merge-base --is-ancestor "$old" "$new" 2>/dev/null; then
     printf 'forward'; return 0
@@ -2954,7 +3008,7 @@ ancestry_floor() {
     }
     return 0
   fi
-  ancestry_cls="$(ancestry_class "$repo" "$2" "$3")"
+  ancestry_cls="$(ancestry_class "$2" "$3")"
   ancestry_gate "$ancestry_cls" "$4" "$2" "$3" "$repo" || return 1
   case "$ancestry_cls" in
     diverged)
@@ -3509,13 +3563,16 @@ freeze_file() {
   cat -- "$1" >"$FROZEN_COPY"
 }
 
+# Names a repository and opens none: the two questions it asks are about
+# paths and read no object. sgit_dir is left empty, for the verb to choose.
 resolve_repo() {
   [ $# -ge 1 ] || usage
+  sgit_dir="" copy_dir=""
   repo="$(readlink -f "$1")"
   [ -n "$repo" ] && [ -d "$repo" ] || { say_err "not a directory: " "$1"; exit 1; }
   # Let git's own stderr through -- swallowing it turned a safe.directory
   # refusal into a misleading "not a git work tree".
-  sgit rev-parse --is-inside-work-tree >/dev/null \
+  sgit_dir="$repo" sgit rev-parse --is-inside-work-tree >/dev/null \
     || { say_err "not a usable git work tree (git's own error is above): " "$repo"; exit 1; }
   # A repo pin names a commit of the WHOLE repo -- there is no per-subdir
   # trust semantic, so a slot keyed on a subdirectory could only mislead:
@@ -3523,13 +3580,115 @@ resolve_repo() {
   # slot could pin one repo at two revs. Refuse rather than silently re-key
   # to the root: a trust ceremony names its object.
   local top
-  top="$(sgit rev-parse --show-toplevel)" || exit 1
+  top="$(sgit_dir="$repo" sgit rev-parse --show-toplevel)" || exit 1
   if [ "$repo" != "$(readlink -f "$top")" ]; then
     say_err "not the work-tree root: " "$repo"
     say_err "       a pin names the whole repo; name its root: " "$top"
     exit 1
   fi
   default_slot="$(slot_dir_for "$(tier_user)" "$repo")"
+}
+
+# ---- the verified copy -----------------------------------------------------
+#
+# A CEREMONY READS A COPY IT CHECKED, NEVER THE USER'S REPOSITORY. Every
+# process running as the user can write that repository, and git believes
+# what it finds in it: info/attributes turns a change into "Binary files
+# differ", a commit-graph file gives a commit parents or a tree it does not
+# have, a loose object file holding other bytes is shown under the old id
+# (git does not check the id of a file or directory it reads), and
+# .git/config names the program that checks a signature. Switches close
+# some such channels one at a time; for a swapped object there is none.
+#
+# So the revs a verb reads are fetched into an empty repository in the
+# private workdir, and every read of content or ancestry happens there. The
+# fetch is what checks: git computes each arriving object's id from its
+# bytes, so one that is not what its id says never arrives, and the fetch
+# fails instead of showing it. The copy's config, refs and info/ files are
+# the ones made here. It holds only what the verb named, and it goes when
+# the run ends (cleanup_workdir).
+#
+# The one git process that opens the user's object store is upload-pack, the
+# sending half of the fetch, which git keeps safe to run on a repository
+# nobody vouches for (git-upload-pack(1), SECURITY). file://, never a plain
+# path or a clone of one: those may link or copy object files as they are.
+#
+# What this does not do: make the user's repository true. A deployer that
+# reads the approved rev from it must check ids itself, as Nix does.
+
+# Open an empty copy of $repo for reading. copy_fetch fills it.
+copy_open() {
+  local fmt
+  [ -n "$workdir" ] || workdir="$(pinned_mktemp -d)" || exit 1
+  FREEZE_N=$((FREEZE_N + 1))
+  # The same hash as the user's repository, or the two cannot talk.
+  fmt="$(sgit_dir="$repo" sgit rev-parse --show-object-format)" || exit 1
+  case "$fmt" in
+    sha1|sha256) ;;
+    *) error "a repository with an unknown object format: " "$fmt"; exit 1 ;;
+  esac
+  copy_dir="$(cd -- "$workdir" && pwd -P)/copy.$FREEZE_N" || exit 1
+  sgit_dir="$copy_dir"
+  # A large history takes a while to arrive, and nothing else is on screen.
+  [ ! -t 2 ] || printf '%scopying the repository, each object checked against its id%s\n' \
+    "$C2_DIM" "$C2_OFF" >&2
+  sgit init -q --bare --template= --initial-branch=copy --object-format="$fmt" \
+    || { error "cannot make a directory for the copy: " "$copy_dir"; exit 1; }
+}
+
+# Bring what the verb reads into the open copy: <source>:<ref> each, where
+# the source is HEAD, a full ref name or a full commit id, and HEAD goes to
+# refs/heads/copy, which makes it the copy's own HEAD. Returns 1 when any of
+# them did not arrive, with git's words in COPY_SAID for the caller to show.
+COPY_SAID=""
+copy_fetch() { # <source>:<ref>...
+  local spec
+  # git decodes %XX in a file:// URL, so a percent sign in the path is
+  # spelled as one. Protocol 2 is what lets a commit be asked for by id.
+  COPY_SAID="$(sgit -c protocol.version=2 -c transfer.fsckObjects=true \
+    fetch -q --no-tags --no-write-fetch-head --no-auto-maintenance \
+    "file://${repo//\%/%25}" "$@" 2>&1)" || return 1
+  # A shallow clone's refs are dropped with a warning and exit 0.
+  for spec in "$@"; do
+    sgit rev-parse -q --verify "${spec#*:}" >/dev/null 2>&1 || return 1
+  done
+}
+
+# Bring one commit by its id, unless it came with what is already there.
+copy_rev() { # <full commit id>
+  COPY_SAID=""
+  sgit cat-file -e "$1^{commit}" 2>/dev/null && return 0
+  copy_fetch "$1:refs/pinned/rev" && sgit cat-file -e "$1^{commit}" 2>/dev/null
+}
+
+# The refusal when copy_fetch failed: git's words, then ours, then what to do.
+copy_refuse() { # <what stays as it is>
+  git_said "$COPY_SAID"
+  error "cannot copy the repository to read it, $1: " "$repo"
+  case "$COPY_SAID" in
+    *"couldn't find remote ref"*) ;;
+    *shallow*) echo "        a shallow clone lacks the history a review reads; complete it: git fetch --unshallow" >&2 ;;
+    *) say_err "        an object that is missing or is not what its id says is listed by git fsck, run in: " "$repo" ;;
+  esac
+}
+
+# The copy a review reads: what the candidate is named by, and the pinned
+# rev, which a backward or diverged candidate does not bring along. A pinned
+# rev the repository cannot hand over is no refusal by itself: the lattice
+# then calls the move diverged, which the human has to declare.
+review_copy() { # <pinned rev, or ''> <source>:<ref>...
+  local old="$1"; shift
+  copy_open
+  copy_fetch "$@" || {
+    copy_refuse "pin unchanged"
+    log_action approve "$repo" "" copy-failed
+    exit 1
+  }
+  if [ -n "$old" ] && ! copy_rev "$old"; then
+    git_said "$COPY_SAID"
+    printf '%snote: this repository does not hand over the pinned rev (rewritten history, gc or damage): %s%s\n' \
+      "$C2_YEL" "$old" "$C2_OFF" >&2
+  fi
 }
 
 # Declared-name grammar for the slot's `release` record, deliberately
@@ -4726,7 +4885,7 @@ case "$action" in
       # review: an unprivileged PREVIEW of what authenticating will let
       # you review, so the sudo prompt never arrives context-free. This is
       # orientation only -- the authoritative review re-derives everything
-      # from the object store as root, after sudo.
+      # from a verified copy as root, after sudo.
       if [ "$action" = "review" ]; then
         preview_repos=() preview_tag="" skip_next=0 want_tag=0 file_mode=0 have_ev=0
         preview_step=0 preview_trust=0 preview_signed=0 preview_decl=""
@@ -4948,6 +5107,11 @@ case "$action" in
           all_pinned=1 first_prev=1 preview_after="" preview_disp=""
           for preview_repo in "${preview_repos[@]}"; do
             resolve_repo "$preview_repo"
+            # The user's own repository, not a copy: this half is orientation,
+            # and the root side reads a verified copy and derives all of it
+            # again. (An exec into sudo would also leave a copy behind: it
+            # skips the exit trap.)
+            sgit_dir="$repo"
             # A bad --tag name dies HERE, pre-sudo -- failing early is the
             # point of the preview.
             if [ -n "$preview_tag" ]; then
@@ -5061,6 +5225,10 @@ case "$action" in
               fi
             else
               printf '%spinned:%s     (none -- first approval)\n' "$C_B" "$C_OFF"
+            fi
+            # Said on this side only: root does not compare the work tree.
+            if work_tree_dirty; then
+              printf '%snote: the work tree is dirty; only committed content is reviewed%s\n' "$C_YEL" "$C_OFF"
             fi
           done
           if [ -n "$preview_after" ]; then
@@ -5581,7 +5749,7 @@ do_approve() {
     resolve_repo "$repo_arg"
     local slot="$default_slot"
     if [ -n "$sel_tag" ]; then
-      sgit check-ref-format "refs/tags/$sel_tag" \
+      sgit_dir="$repo" sgit check-ref-format "refs/tags/$sel_tag" \
         || { say_err "invalid tag name: " "$sel_tag"; exit 1; }
       # An explicitly selected tag is also the DECLARED name; refuse
       # upfront if it cannot be declared (the fallback declaration from a
@@ -5660,11 +5828,18 @@ do_approve() {
       # signers, then pin the commit they name. This is the second-machine
       # bootstrap: clone anywhere, install the signer key once, approve the tag.
       local t
+      local -a tag_refs=()
       for t in "${tag_args[@]}"; do
         case "$t" in
           -*) say_err "invalid tag name: " "$t"; exit 1 ;;
         esac
+        # Before the name becomes part of a refspec, where `:` and `*` mean
+        # something.
+        sgit_dir="$repo" sgit check-ref-format "refs/tags/$t" \
+          || { say_err "invalid tag name: " "$t"; exit 1; }
+        tag_refs+=("refs/tags/$t:refs/tags/$t")
       done
+      [ -z "$sel_tag" ] || tag_refs+=("refs/tags/$sel_tag:refs/tags/$sel_tag")
       # Per-slot signers take precedence; the user-tier file is the
       # fallback. A key trusted to vouch for one repo shouldn't implicitly
       # vouch for every repo on the machine; keep machine-wide keys in the
@@ -5682,6 +5857,10 @@ do_approve() {
       fi
       verify_root_owned_path "$PINNED_ROOT" || exit 1
       verify_record_file "$signers" || exit 1
+      # The tag objects arrive with their tags. Checked in the copy, whose
+      # config is pinned's own: a repository's config can name the program
+      # that answers whether a signature is good.
+      review_copy "$old_hash" "${tag_refs[@]}"
       # Every tag must verify AND name the same commit -- all-or-nothing;
       # a single failure leaves the pin unchanged.
       #
@@ -5696,11 +5875,7 @@ do_approve() {
       hash=""
       for t in "${tag_args[@]}"; do
         if ! vt_out="$(sgit -c gpg.ssh.allowedSignersFile="$signers" verify-tag "$t" 2>&1)"; then
-          while IFS= read -r vt_line; do
-            [ -n "$vt_line" ] || continue
-            untrusted_var vt_disp "$vt_line" "" 2
-            printf '%s\n' "$vt_disp" >&2
-          done <<<"$vt_out"
+          git_said "$vt_out"
           error "signature verification failed, pin unchanged: " "$t"
           log_action approve "$repo" "$t" verify-failed
           exit 1
@@ -5783,16 +5958,14 @@ do_approve() {
       [ "${#tag_args[@]}" -le 1 ] \
         || printf '%s✓ %d/%d tags agree on the candidate%s\n' "$C_GRN$C_B" "${#tag_args[@]}" "${#tag_args[@]}" "$C_OFF"
     else
-      # Human gate: read the diff since the last pin from the object store,
+      # Human gate: read the diff since the last pin from the verified copy,
       # at HEAD or at the --tag selector's commit.
       if [ -n "$sel_tag" ]; then
+        review_copy "$old_hash" "refs/tags/$sel_tag:refs/tags/$sel_tag"
         hash="$(sgit rev-parse "refs/tags/${sel_tag}"'^{commit}')"
       else
+        review_copy "$old_hash" HEAD:refs/heads/copy
         hash="$(sgit rev-parse 'HEAD^{commit}')"
-      fi
-
-      if ! sgit_diff --quiet 2>/dev/null || ! sgit_diff --cached --quiet 2>/dev/null; then
-        echo "note: work tree is dirty; only committed content at $hash is being approved" >&2
       fi
 
       if [ -n "$old_hash" ] && [ "$old_hash" = "$hash" ]; then
@@ -7022,15 +7195,22 @@ do_rekey() {
         exit 1
       }
       # resolve_repo is the contract every repo verb resolves through: a
-      # usable work tree, named at its ROOT. It sets $repo, which the sgit
-      # below runs against.
+      # usable work tree, named at its ROOT. It sets $repo, which the copy
+      # is made from.
       resolve_repo "$new"
       # A record names a commit, so the repository that answers to it is the
-      # one whose object store HOLDS that commit. A work tree that does not
-      # is a different repository wearing the new name.
-      sgit cat-file -e "${rev}^{commit}" 2>/dev/null || {
-        refused "this work tree's object store does not hold the pinned rev: " "$new"
-        say_err "        this is not the repository the record names, whose rev is " "$rev"
+      # one whose object store HOLDS that commit, which it shows by handing
+      # it over. A work tree that does not is a different repository wearing
+      # the new name; one that hands over something else is refused as any
+      # damaged one is.
+      copy_open
+      copy_rev "$rev" || {
+        case "$COPY_SAID" in
+          ''|*"not our ref"*)
+            refused "this work tree's object store does not hold the pinned rev: " "$new"
+            say_err "        this is not the repository the record names, whose rev is " "$rev" ;;
+          *) copy_refuse "record unchanged" ;;
+        esac
         exit 1
       }
       ;;
@@ -7319,9 +7499,21 @@ do_declare() {
       printf '%salready rev-only%s\n' "$C_GRN" "$C_OFF"
       exit 0
     fi
+    # For the pinned: row's subject alone; a rev this repository no longer
+    # holds says so there.
+    copy_open
+    copy_rev "$rev" || true
   else
-    # THE INVARIANT, via sgit (scrubbed env, no user git config, no
-    # hooks): the name must already resolve to the pinned rev.
+    # THE INVARIANT, in the verified copy: the name must already resolve to
+    # the pinned rev. The tag object is fetched with the tag, so what it
+    # points at is what its own bytes say.
+    copy_open
+    copy_fetch "refs/tags/$name:refs/tags/$name" || {
+      case "$COPY_SAID" in
+        *"couldn't find remote ref"*) ;;
+        *) copy_refuse "declaration unchanged"; exit 1 ;;
+      esac
+    }
     t_hash="$(sgit rev-parse -q --verify "refs/tags/${name}"'^{commit}' 2>/dev/null || true)"
     if [ -z "$t_hash" ]; then
       printf '%s✗ refused:%s this checkout has no such tag: %s\n' \
@@ -7891,13 +8083,16 @@ do_rev() {
 
 # What the commit's author puts in a reply: the full id, the commits since
 # the pin, and the words the review will show for that commit. Unprivileged
-# and read-only, through sgit like everything else. It takes the rev
+# and read-only, through sgit like everything else, from the user's own
+# repository: the review checks the words and the count against its verified
+# copy, so a wrong answer here costs a refusal there. It takes the rev
 # explicitly and never defaults to HEAD: the author names the id their own
 # commit printed, so a commit planted on top since then shows up as a
 # different HEAD here and as different words at the review.
 do_words() {
   [ $# -eq 2 ] || usage
   resolve_repo "$1"
+  sgit_dir="$repo"
   local rev="$2" hash head_hash old_hash rec_rc=0 cls="" subj
   case "$rev" in -*|'') say_err "invalid rev: " "$rev"; exit 1 ;; esac
   hash="$(sgit rev-parse -q --verify "${rev}^{commit}")" \
@@ -7906,7 +8101,7 @@ do_words() {
   [ "$rec_rc" -ne 1 ] || read_rev "$default_slot" "$repo" >/dev/null || exit 1
   old_hash="$REC_DIGEST"
   head_hash="$(sgit rev-parse 'HEAD^{commit}')"
-  [ -z "$old_hash" ] || cls="$(ancestry_class "$repo" "$old_hash" "$hash")"
+  [ -z "$old_hash" ] || cls="$(ancestry_class "$old_hash" "$hash")"
   # A release tag is reviewed with --tag, which resolves the tag, not HEAD.
   local tag_opt="" wq
   if sgit show-ref -q --verify "refs/tags/$rev" 2>/dev/null; then
@@ -7968,6 +8163,9 @@ do_status() {
     return
   fi
   resolve_repo "$@"
+  # The user's own repository: status prints where it stands and records
+  # nothing.
+  sgit_dir="$repo"
   local slot="$default_slot" hash head_hash ahead rec_rc=0 slot_respell
   # Uncaptured, so REC_PATH survives: status is the repo's answer surface
   # (verify covers file pins only), so a record naming a former spelling of
@@ -8053,7 +8251,9 @@ do_status() {
     printf '%swarning: the pinned rev is missing from this checkout (rewritten history or gc?) --%s\n' "$C_RED$C_B" "$C_OFF"
     printf '%s         a deploy that needs to re-fetch it will fail; restore the commit or re-approve%s\n' "$C_RED$C_B" "$C_OFF"
   fi
-  if ! sgit_diff --quiet 2>/dev/null || ! sgit_diff --cached --quiet 2>/dev/null; then
+  if [ "$EUID" -eq 0 ]; then
+    printf '%s(work tree not compared as root; status without sudo does)%s\n' "$C_DIM" "$C_OFF"
+  elif work_tree_dirty; then
     printf '%swarning: work tree is dirty (uncommitted changes are never approved)%s\n' "$C_YEL" "$C_OFF"
   fi
 }
@@ -8154,6 +8354,9 @@ do_sign() {
     -*) say_err "invalid tag name: " "$tag_name"; exit 1 ;;
   esac
   resolve_repo "$1"
+  # The user's own repository: the tag is written there, at the hash the
+  # root-owned record holds.
+  sgit_dir="$repo"
   sgit check-ref-format "refs/tags/$tag_name" \
     || { say_err "invalid tag name: " "$tag_name"; exit 1; }
 
@@ -8377,9 +8580,10 @@ list_tilde() { # path
 # whose HEAD descends from the pin: the default view names those in its
 # review line. A file's state is verify's own exit (in a subshell, as status
 # does), so the listing can never disagree with the gate. A repo's comes from
-# sgit, the scrubbed git every reading verb uses.
+# sgit, the scrubbed git every reading verb uses, on the user's own
+# repository: a copy of each would cost a fetch per row, for a display.
 list_live() { # path
-  local path="$1" rc head n repo gone
+  local path="$1" rc head n sgit_dir gone
   LV_CLASS="" LV_MSG="" LV_PAST=0
   if list_has_problem slot-malformed; then LV_CLASS=bad LV_MSG="malformed slot"; return 0; fi
   if list_has_problem record-corrupt; then LV_CLASS=bad LV_MSG="corrupt record"; return 0; fi
@@ -8410,7 +8614,7 @@ list_live() { # path
     LV_CLASS=part LV_MSG="record names another path"
     return 0
   fi
-  repo="$path"   # sgit runs git -C "$repo"
+  sgit_dir="$path"
   if ! head="$(sgit rev-parse -q --verify 'HEAD^{commit}' 2>/dev/null)"; then
     LV_CLASS=bad LV_MSG="not a readable git work tree"
     return 0
@@ -8986,13 +9190,19 @@ do_show_repo() {
     say_cmd "nothing is pinned here, and show re-displays a pin; review it first: pinned review " "$repo"
     exit 1
   }
-  # Availability up front: a rev the object store no longer holds (rewritten
-  # history or gc) has nothing to display, and saying so beats a raw git error
-  # arriving mid-header with part of a ceremony already on screen. cat-file -e
-  # answers existence only -- the display itself goes through sgit_diff.
-  sgit cat-file -e "${hash}^{commit}" 2>/dev/null || {
-    error "the pinned rev $hash is missing from this checkout (rewritten history or gc?)"
-    echo "        there is nothing to re-display; restore the commit or re-approve" >&2
+  # The copy is what makes this the approved content: an object store that
+  # holds other bytes under the pinned id hands over nothing. Availability up
+  # front: a rev the object store no longer holds (rewritten history or gc)
+  # has nothing to display, and saying so beats a raw git error arriving
+  # mid-header with part of a ceremony already on screen.
+  copy_open
+  copy_rev "$hash" || {
+    case "$COPY_SAID" in
+      ''|*"not our ref"*)
+        error "the pinned rev $hash is missing from this checkout (rewritten history or gc?)"
+        echo "        there is nothing to re-display; restore the commit or re-approve" >&2 ;;
+      *) copy_refuse "nothing shown" ;;
+    esac
     exit 1
   }
 
@@ -9008,10 +9218,16 @@ do_show_repo() {
 
   # ORIENTATION ONLY -- where the checkout stands relative to the pin. The
   # display below is of the PIN, never of HEAD, so nothing here selects what
-  # gets shown; it just keeps a reader from mistaking one for the other.
+  # gets shown; it just keeps a reader from mistaking one for the other. A
+  # HEAD that cannot be copied costs this line, never the display.
+  copy_fetch HEAD:refs/heads/copy || true
   head_hash="$(sgit rev-parse -q --verify 'HEAD^{commit}' 2>/dev/null || true)"
   if [ -z "$head_hash" ]; then
-    printf '%sthis checkout has no live HEAD%s\n' "$C_DIM" "$C_OFF"
+    case "$COPY_SAID" in
+      *"couldn't find remote ref"*) printf '%sthis checkout has no live HEAD%s\n' "$C_DIM" "$C_OFF" ;;
+      *) git_said "$COPY_SAID"
+         printf '%slive HEAD cannot be copied (git fsck lists what is wrong)%s\n' "$C_YEL" "$C_OFF" ;;
+    esac
   elif [ "$head_hash" = "$hash" ]; then
     printf '%slive HEAD is at the pin%s\n' "$C_DIM" "$C_OFF"
   elif sgit merge-base --is-ancestor "$hash" HEAD 2>/dev/null; then

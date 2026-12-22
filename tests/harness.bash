@@ -56,7 +56,11 @@
 #   - the preview's mirrored copies of review --step's refusals stay
 #     untested (S8e covers the root-side originals, which are the
 #     authoritative half)
-#   - signed-tag approval / `signer` / `sign` need an SSH agent and keys
+#   - `signer` and `sign` with an SSH agent. Signed-tag approval is covered
+#     with throwaway key files (S32); more than one tag at once is not
+#   - the verified copy as ROOT: here the repository and the reader have one
+#     owner, so what is untested is upload-pack serving a repository another
+#     account owns. S32 covers the copy itself
 #   - the group-read tier (0750 root:_<user>-pinned) cannot be built without
 #     root: the stub always takes ensure_tree's no-group 0700 branch
 #   - the OWNER half of verify's exit-30 invariant is never driven through a
@@ -67,8 +71,7 @@
 #     do_verify still calls it; what stays uncovered is only the stat_owner
 #     read and the wording of the two refusals. The MODE half is real (S3)
 #   - blake2b/blake3 algorithms are not exercised (sha256 only)
-#   - `show` and `status <repo>` dirty-tree warnings: only status's
-#     approved/never-approved verdicts are covered
+#   - `status <repo>`'s dirty-tree warning (S32 has the preview's note)
 #
 # S8's first case is a REGRESSION test: a first-ever repo approval (no slot
 # dir yet) must succeed. This harness caught it refusing on delivery day --
@@ -465,6 +468,13 @@ args=("\$@")
 EOF
 chmod 755 "$PROBE"
 
+# The same, with the repository in $repo open for reading as the orientation
+# verbs open it: sgit has no repository of its own until a verb chooses one.
+LIVE_PROBE="$FIX/live-probe"
+sed 's/^\. ".*" probe$/&\nsgit_dir="$repo"/' "$PROBE" > "$LIVE_PROBE"
+grep -q '^sgit_dir="\$repo"$' "$LIVE_PROBE" || bail "LIVE PROBE FAILED: no repository is chosen in it"
+chmod 755 "$LIVE_PROBE"
+
 mkdir -p "$SUB"
 
 # --- drivers ----------------------------------------------------------------
@@ -492,6 +502,10 @@ run_preview() { # verb args... -- run_pinned against the PREVIEW stub
 run_probe() { # fn args... -- stdout in \$POUT, stderr in \$ERRF
   RC=0
   POUT="$("$PROBE" "$@" 2>"$ERRF")" || RC=$?
+}
+run_live_probe() { # fn args... -- on the repository in $repo
+  RC=0
+  POUT="$("$LIVE_PROBE" "$@" 2>"$ERRF")" || RC=$?
 }
 run_probe_in() { # dir fn args...
   local d="$1"; shift
@@ -1706,20 +1720,20 @@ if [ "$GIT_OK" -eq 1 ]; then
   hgit replace "$HEAD_HASH" "$CRAFT_HASH"
   assert_eq "$(hgit cat-file -p "$HEAD_HASH:file.txt")" "crafted" \
     "CONTROL: plain git reads the approved rev through the replace ref"
-  POUT="$(repo="$REPO_FIX" "$PROBE" sgit cat-file -p "$HEAD_HASH:file.txt" 2>"$ERRF")" || true
+  POUT="$(repo="$REPO_FIX" "$LIVE_PROBE" sgit cat-file -p "$HEAD_HASH:file.txt" 2>"$ERRF")" || true
   assert_eq "$POUT" "fixture" "sgit reads the approved rev's TRUE tree despite a replace ref"
   hgit replace -d "$HEAD_HASH" >/dev/null
   printf '%s %s\n' "$HEAD_HASH" "$CRAFT_HASH" > "$REPO_FIX/.git/info/grafts"
   assert_eq "$(hgit -c advice.graftFileDeprecated=false rev-list --parents -1 "$HEAD_HASH" | wc -w | tr -d ' ')" 2 \
     "CONTROL: plain git gives the approved rev a grafted parent"
-  POUT="$(repo="$REPO_FIX" "$PROBE" sgit rev-list --parents -1 "$HEAD_HASH" 2>"$ERRF")" || true
+  POUT="$(repo="$REPO_FIX" "$LIVE_PROBE" sgit rev-list --parents -1 "$HEAD_HASH" 2>"$ERRF")" || true
   assert_eq "$(printf '%s' "$POUT" | wc -w | tr -d ' ')" 1 \
     "sgit sees the approved rev's TRUE parents despite a graft"
   rm -f "$REPO_FIX/.git/info/grafts"
   printf '%s\n' "$CRAFT_HASH" > "$REPO_FIX/.git/shallow"
   assert_eq "$(hgit rev-list --parents -1 "$CRAFT_HASH" | wc -w | tr -d ' ')" 1 \
     "CONTROL: plain git reads the crafted rev as parentless under a shallow mark"
-  POUT="$(repo="$REPO_FIX" "$PROBE" sgit rev-list --parents -1 "$CRAFT_HASH" 2>"$ERRF")" || true
+  POUT="$(repo="$REPO_FIX" "$LIVE_PROBE" sgit rev-list --parents -1 "$CRAFT_HASH" 2>"$ERRF")" || true
   assert_eq "$(printf '%s' "$POUT" | wc -w | tr -d ' ')" 2 \
     "sgit sees the crafted rev's TRUE parent despite a shallow mark"
   rm -f "$REPO_FIX/.git/shallow"
@@ -1727,12 +1741,12 @@ if [ "$GIT_OK" -eq 1 ]; then
 
   # sgit_diff is plain text and color_diff colors it (S21 has the renderer's
   # own cases): git's escapes would end in its bare `ESC[m` reset, ours never.
-  POUT="$(repo="$REPO_FIX" "$PROBE" eval "HL_ON=1; sgit_diff $HEAD_HASH $CRAFT_HASH | color_diff" 2>"$ERRF")" || true
+  POUT="$(repo="$REPO_FIX" "$LIVE_PROBE" eval "HL_ON=1; sgit_diff $HEAD_HASH $CRAFT_HASH | color_diff" 2>"$ERRF")" || true
   printf '%s\n' "$POUT" > "$OUT"
   assert_contains "$OUT" $'\033[1;35mdiff --git a/file.txt b/file.txt\033[0m' "a git diff's file header is colored by color_diff"
   assert_contains "$OUT" $'\033[31m-fixture\033[0m' "a git diff's removed line is colored by color_diff"
   assert_missing "$OUT" $'\033[m' "sgit_diff itself emits no color"
-  POUT="$(repo="$REPO_FIX" "$PROBE" eval "HL_ON=; sgit_diff $HEAD_HASH $CRAFT_HASH | color_diff" 2>"$ERRF")" || true
+  POUT="$(repo="$REPO_FIX" "$LIVE_PROBE" eval "HL_ON=; sgit_diff $HEAD_HASH $CRAFT_HASH | color_diff" 2>"$ERRF")" || true
   assert_eq "$POUT" "$(hgit diff --no-ext-diff --no-textconv "$HEAD_HASH" "$CRAFT_HASH")" \
     "color off: the rendered git diff is git's plain text, byte for byte"
 
@@ -2028,7 +2042,7 @@ y
   # sed'd to `if false`), and it differs from the ceremony only by the
   # indent argument -- so the shared helper is driven directly for it.
   RC=0
-  repo="$REPO_D" "$PROBE" print_commit_range "$D_PIN" "$D_HEAD" '  ' >"$OUT" 2>"$ERRF" || RC=$?
+  repo="$REPO_D" "$LIVE_PROBE" print_commit_range "$D_PIN" "$D_HEAD" '  ' >"$OUT" 2>"$ERRF" || RC=$?
   assert_exit "$RC" 0 "the preview form of the listing exits 0"
   assert_contains "$OUT" '2 files  +3 -0  d2 two files' "the preview shows the same enriched line"
   assert_eq "$(grep -cE '^  [0-9a-f]+  ' "$OUT")" 5 "the preview indents every row by its prefix"
@@ -2072,7 +2086,7 @@ y
   bgit "$REPO_D" commit -q -m "$D_LONG"
   D_LONGC="$(bgit "$REPO_D" rev-parse 'HEAD^{commit}')"
   RC=0
-  repo="$REPO_D" "$PROBE" print_commit_range "$D_PIN" "$D_LONGC" '' >"$OUT" 2>"$ERRF" || RC=$?
+  repo="$REPO_D" "$LIVE_PROBE" print_commit_range "$D_PIN" "$D_LONGC" '' >"$OUT" 2>"$ERRF" || RC=$?
   assert_exit "$RC" 0 "the listing exits 0 over a long multi-byte subject"
   assert_contains "$OUT" "1 file   +1 -0  $D_LONG" "a 500-column subject prints whole on its row, columns intact"
   assert_eq "$(grep -c 'd8 a subject' "$OUT")" 1 "and on exactly one line"
@@ -2090,7 +2104,7 @@ y
   bgit "$REPO_D" commit -q -m "d9 subject line" -m "why this commit exists"
   D_BODYC="$(bgit "$REPO_D" rev-parse 'HEAD^{commit}')"
   RC=0
-  repo="$REPO_D" "$PROBE" print_commit_range "$D_PIN" "$D_BODYC" '' >"$OUT" 2>"$ERRF" || RC=$?
+  repo="$REPO_D" "$LIVE_PROBE" print_commit_range "$D_PIN" "$D_BODYC" '' >"$OUT" 2>"$ERRF" || RC=$?
   assert_exit "$RC" 0 "the listing exits 0 over a commit carrying a body"
   assert_contains "$OUT" '  d9 subject line' "the subject of the bodied commit prints"
   assert_missing "$OUT" 'why this commit exists' "the body does not print"
@@ -2111,7 +2125,7 @@ y
   # be one more, a swallowed commit one fewer.
   D_ROWS="$(bgit "$REPO_D" rev-list --count "$D_PIN..$D_FORGEC")"
   RC=0
-  repo="$REPO_D" "$PROBE" print_commit_range "$D_PIN" "$D_FORGEC" '' messages \
+  repo="$REPO_D" "$LIVE_PROBE" print_commit_range "$D_PIN" "$D_FORGEC" '' messages \
     >"$OUT" 2>"$ERRF" || RC=$?
   assert_exit "$RC" 0 "the listing exits 0 with --messages over a planted sentinel"
   assert_eq "$(grep -cE '^[0-9a-f]+  ' "$OUT")" "$D_ROWS" \
@@ -2139,7 +2153,7 @@ why this commit exists
   # Subjects only, over the same range: neither body reaches the display,
   # and the rows are the same rows.
   RC=0
-  repo="$REPO_D" "$PROBE" print_commit_range "$D_PIN" "$D_FORGEC" '' >"$OUT" 2>"$ERRF" || RC=$?
+  repo="$REPO_D" "$LIVE_PROBE" print_commit_range "$D_PIN" "$D_FORGEC" '' >"$OUT" 2>"$ERRF" || RC=$?
   assert_exit "$RC" 0 "the subject-only listing exits 0 over the same range"
   assert_eq "$(grep -cE '^[0-9a-f]+  ' "$OUT")" "$D_ROWS" "it prints the same rows"
   assert_missing "$OUT" 'FORGED SUBJECT' "no planted text reaches a subject-only listing"
@@ -2164,7 +2178,7 @@ why this commit exists
   bgit "$REPO_D" commit -q --cleanup=verbatim -F <(printf 'd14 mixed body\n\nline one\r\nline two\n')
   D_DOCC="$(bgit "$REPO_D" rev-parse 'HEAD^{commit}')"
   RC=0
-  repo="$REPO_D" "$PROBE" print_commit_range "$D_FORGEC" "$D_DOCC" '' messages \
+  repo="$REPO_D" "$LIVE_PROBE" print_commit_range "$D_FORGEC" "$D_DOCC" '' messages \
     >"$OUT" 2>"$ERRF" || RC=$?
   assert_exit "$RC" 0 "the listing exits 0 over bodies with tabs and CRs"
   assert_line "$OUT" "key:	value" "a tab inside a body line is layout, printed raw"
@@ -2458,13 +2472,13 @@ if [ "$GIT_OK" -eq 1 ]; then
   G_SLOT="$(slot_of "$REPO_G")"
 
   # --- the class itself, straight from the helper ---------------------------
-  run_probe_in "$REPO_G" ancestry_class "$REPO_G" "$G_BASE" "$G_C2"
+  repo="$REPO_G" run_live_probe ancestry_class "$G_BASE" "$G_C2"
   assert_eq "$POUT" forward "a descendant of the pin is forward"
-  run_probe_in "$REPO_G" ancestry_class "$REPO_G" "$G_C2" "$G_BASE"
+  repo="$REPO_G" run_live_probe ancestry_class "$G_C2" "$G_BASE"
   assert_eq "$POUT" backward "an ancestor of the pin is backward"
-  run_probe_in "$REPO_G" ancestry_class "$REPO_G" "$G_C2" "$G_X"
+  repo="$REPO_G" run_live_probe ancestry_class "$G_C2" "$G_X"
   assert_eq "$POUT" diverged "a side line is diverged"
-  run_probe_in "$REPO_G" ancestry_class "$REPO_G" "$G_C2" "$G_C2"
+  repo="$REPO_G" run_live_probe ancestry_class "$G_C2" "$G_C2"
   assert_eq "$POUT" equal "the same rev is equal"
 
   # --- forward is untouched: no alarm, the ordinary listing -----------------
@@ -6734,6 +6748,346 @@ assert_contains "$MODULE_NIX" 'system.activationScripts.preActivation.text' \
 assert_contains "$MODULE_NIX" '${./check-ids.bash} security.pinned' \
   "the module passes check-ids.bash its option name"
 assert_eq "$(grep -ci pinnix "$CHK_SRC" || true)" 0 "check-ids.bash names no tool built on pinned"
+
+# ---------------------------------------------------------------------------
+say "S32: a ceremony reads a verified copy, never the user's repository"
+# ---------------------------------------------------------------------------
+# Every process running as the user can write the repository under review, and
+# git believes what it finds there. Each case plants one such lie, shows with
+# a CONTROL that git tells it when it reads that repository, and then asserts
+# what the ceremony shows, records and starts. The programs a config names
+# here only append to a marker file.
+if [ "$GIT_OK" -eq 1 ]; then
+  VC="$FIX/verified"
+  VC_TMP="$FIX/verified-tmp"
+  VC_MARK="$FIX/verified-marker"
+  mkdir -p "$VC" "$VC_TMP"
+  # The git the stub runs, not the one on this PATH: that one may refuse a
+  # repository with the very settings the cases plant.
+  vgit() { PATH="$STUB_PATH" bgit "$@"; }
+  vcrepo() { # name [git-init-option] -- one -> two, pinned at the first; sets R V_A V_B
+    R="$VC/$1"; mkdir -p "$R"
+    vgit "$R" init -q ${2:+"$2"}
+    [ "$(vgit "$R" rev-parse --show-toplevel)" = "$R" ] || bail "S32: $R is not its own repository"
+    printf 'one\n' > "$R/f"; vgit "$R" add f; vgit "$R" commit -q -m one
+    printf 'two\n' > "$R/f"; vgit "$R" commit -q -am two
+    V_A="$(vgit "$R" rev-parse HEAD~1)"; V_B="$(vgit "$R" rev-parse HEAD)"
+    seed_rev "$R" "$V_A"
+  }
+  loose() { printf '%s/.git/objects/%s/%s\n' "$R" "${1:0:2}" "${1:2}"; } # object id
+  swap() { # id other-id -- the bytes of the second under the name of the first
+    chmod u+w "$(loose "$1")"
+    cat "$(loose "$2")" > "$(loose "$1")"
+  }
+  marker_prog() { # path [shell text] -- a program that says it ran
+    printf '#!/bin/sh\necho ran >> "%s"\n%s\n' "$VC_MARK" "${2:-exit 1}" > "$1"
+    chmod 755 "$1"
+  }
+  pin_of() { rev_in "$(slot_of "$1")/rev.git"; }
+  review_in() { # review args... -- with its work directory in the empty VC_TMP
+    TMPDIR="$VC_TMP" run_pinned review "$@"
+  }
+  assert_copy_gone() { assert_eq "$(ls -A "$VC_TMP")" "" "$1"; }
+
+  # --- info/attributes: a change drawn as "Binary files differ" -------------
+  # attr.tree does not cover this file, and no switch does.
+  vcrepo attributes
+  mkdir -p "$R/.git/info"
+  printf '* -diff\n' > "$R/.git/info/attributes"
+  RC=0; POUT="$(repo="$R" "$LIVE_PROBE" sgit_diff "$V_A" "$V_B" 2>"$ERRF")" || RC=$?
+  printf '%s\n' "$POUT" > "$OUT"
+  assert_contains "$OUT" "Binary files a/f and b/f differ" \
+    "CONTROL: read in place, info/attributes hides the change"
+  ANS='
+y
+'
+  review_in "$R"
+  assert_exit "$RC" 0 "a review with a planted info/attributes completes"
+  assert_line "$OUT" "+two" "and shows the change"
+  assert_missing "$OUT" "Binary files" "not that binary files differ"
+  assert_eq "$(pin_of "$R")" "$V_B" "the approval is recorded"
+  assert_copy_gone "the copy is gone after an approval"
+
+  # --- a forged commit-graph ------------------------------------------------
+  # X is an orphan holding "evil". The commit-graph file is rewritten to give
+  # it the pinned commit as a parent, then the pinned commit's tree as well.
+  vcrepo graph
+  seed_rev "$R" "$V_B"
+  vgit "$R" checkout -q --orphan x
+  printf 'evil\n' > "$R/f"; vgit "$R" add f; vgit "$R" commit -q -m X
+  V_X="$(vgit "$R" rev-parse HEAD)"
+  graph_lie() { # [tree]
+    vgit "$R" branch -f keep "$V_B"
+    vgit "$R" commit-graph write --reachable >/dev/null 2>&1
+    chmod u+w "$R/.git/objects/info/commit-graph"
+    LC_ALL=C perl -e '
+      my ($p, $x, $b, $tree) = @ARGV;
+      open(my $f, "+<:raw", $p) or die; local $/; my $d = <$f>;
+      substr($d, 0, 4) eq "CGPH" or die "not a commit-graph";
+      my %at;
+      for my $i (0 .. ord(substr($d, 6, 1))) {
+        my ($id, $hi, $lo) = unpack("a4NN", substr($d, 8 + 12 * $i, 12));
+        $at{$id} = $lo;
+      }
+      my $n = unpack("N", substr($d, $at{OIDF} + 255 * 4, 4));
+      my %pos = map { unpack("H40", substr($d, $at{OIDL} + 20 * $_, 20)) => $_ } 0 .. $n - 1;
+      my ($rx, $rb) = map { $at{CDAT} + 36 * $pos{$_} } $x, $b;
+      substr($d, $rx + 20, 4) = pack("N", $pos{$b});          # first parent
+      my $lb = unpack("N", substr($d, $rb + 28, 4)) >> 2;     # its level
+      my $hx = unpack("N", substr($d, $rx + 28, 4));
+      substr($d, $rx + 28, 4) = pack("N", (($lb + 1) << 2) | ($hx & 3));
+      substr($d, $rx, 20) = substr($d, $rb, 20) if $tree;
+      seek($f, 0, 0); print $f $d; close($f) or die;' \
+      "$R/.git/objects/info/commit-graph" "$V_X" "$V_B" "$@"
+  }
+  graph_lie
+  repo="$R" run_live_probe ancestry_class "$V_B" "$V_X"
+  assert_eq "$POUT" forward "CONTROL: read in place, a forged commit-graph makes a stranger a descendant"
+  ANS='
+y
+'
+  review_in "$R"
+  assert_exit "$RC" 1 "a review of that commit is refused"
+  assert_contains "$OUT" "the candidate has diverged from the pin" "as the diverged move it is"
+  assert_eq "$(pin_of "$R")" "$V_B" "the pin is unchanged"
+  assert_copy_gone "the copy is gone after a refusal"
+  # The approval that shows no diff rests on the ancestry alone.
+  ANS=""
+  review_in "$R" --words "$("$PROBE" commit_words "$V_X" | tr ' ' '-')" --commits 1
+  assert_exit "$RC" 1 "and so is an approval of it by words"
+  assert_eq "$(pin_of "$R")" "$V_B" "which leaves the pin unchanged too"
+
+  graph_lie tree
+  RC=0; POUT="$(repo="$R" "$LIVE_PROBE" sgit_diff "$V_B" "$V_X" 2>"$ERRF")" || RC=$?
+  assert_eq "$RC:$POUT" "0:" "CONTROL: read in place, a forged tree makes the diff empty"
+  ANS='
+y
+'
+  review_in "$R"
+  assert_exit "$RC" 1 "a review across a forged tree is refused"
+  assert_contains "$OUT" "✗ error: cannot copy the repository to read it, pin unchanged: $R" \
+    "because the repository does not hand over what its commits name"
+  assert_eq "$(pin_of "$R")" "$V_B" "the pin is unchanged"
+
+  # --- an object file holding another object --------------------------------
+  vcrepo swapped
+  V_EVIL="$(printf 'evil\n' | vgit "$R" hash-object -w --stdin)"
+  swap "$(vgit "$R" rev-parse HEAD:f)" "$V_EVIL"
+  RC=0; POUT="$(repo="$R" "$LIVE_PROBE" sgit_diff "$V_A" "$V_B" 2>"$ERRF")" || RC=$?
+  printf '%s\n' "$POUT" > "$OUT"
+  assert_line "$OUT" "+evil" "CONTROL: read in place, a swapped object shows under the old id"
+  ANS='
+y
+'
+  review_in "$R"
+  assert_exit "$RC" 1 "a review across a swapped object is refused"
+  assert_contains "$OUT" "did not receive expected object" "in git's words"
+  assert_contains "$OUT" "listed by git fsck, run in: $R" "and names the command that finds the object"
+  assert_missing "$OUT" "evil" "none of its content is shown"
+  assert_eq "$(pin_of "$R")" "$V_A" "the pin is unchanged"
+  seed_rev "$R" "$V_B"
+  TMPDIR="$VC_TMP" run_pinned show "$R"
+  assert_exit "$RC" 1 "show refuses the same repository"
+  assert_contains "$OUT" "cannot copy the repository to read it, nothing shown: $R" "and says that nothing was shown"
+  assert_missing "$OUT" "evil" "which is true"
+  assert_copy_gone "the copy is gone after a refused show"
+
+  # A tag object is an object too, and git checks the id of one it peels:
+  # v1 names the first commit, its file says the second.
+  vcrepo swapped-tag
+  vgit "$R" tag -a -m v1 v1 "$V_A"; vgit "$R" tag -a -m other other "$V_B"
+  seed_rev "$R" "$V_B"
+  swap "$(vgit "$R" rev-parse v1)" "$(vgit "$R" rev-parse other)"
+  ANS=""
+  TMPDIR="$VC_TMP" run_pinned declare "$R" --release v1 --yes
+  assert_exit "$RC" 1 "declaring a tag whose object was swapped is refused"
+  assert_contains "$OUT" "cannot copy the repository to read it, declaration unchanged: $R" "and leaves the declaration"
+  assert_absent "$(slot_of "$R")/release" "no release is recorded"
+  assert_copy_gone "the copy is gone after a refused declare"
+
+  # --- programs the repository's config names -------------------------------
+  # The work tree check: a clean filter chosen in info/attributes. Root does
+  # not compare the work tree at all; the pre-sudo half prints the note.
+  vcrepo filter
+  mkdir -p "$R/.git/info"
+  printf '* filter=x\n' > "$R/.git/info/attributes"
+  marker_prog "$VC/filter.prog" 'cat'
+  vgit "$R" config filter.x.clean "$VC/filter.prog"
+  printf 'TWO\n' > "$R/f"
+  RC=0; repo="$R" "$LIVE_PROBE" sgit_diff --quiet >/dev/null 2>&1 || RC=$?
+  assert_file "$VC_MARK" "CONTROL: comparing the work tree starts the filter the repository names"
+  mv "$VC_MARK" "$VC_MARK.filter"
+  ANS='
+y
+'
+  review_in "$R"
+  assert_exit "$RC" 0 "a review of that repository completes"
+  assert_absent "$VC_MARK" "and the ceremony starts no filter"
+  sed 's/^  if \[ "\$EUID" -eq 0 \]; then$/  if [ 0 -eq 0 ]; then/' "$LIB" > "$FIX/dirty-lib.bash"
+  sed "s#\"$LIB\"#\"$FIX/dirty-lib.bash\"#" "$PROBE" > "$FIX/dirty-probe"
+  chmod 755 "$FIX/dirty-probe"
+  RC=0; repo="$R" "$FIX/dirty-probe" work_tree_dirty >/dev/null 2>"$ERRF" || RC=$?
+  assert_exit "$RC" 1 "root is refused the work tree check"
+  assert_contains "$ERRF" "the work tree is not compared as root" "in so many words"
+  assert_absent "$VC_MARK" "before a filter could start"
+  vcrepo dirty
+  printf 'uncommitted\n' > "$R/f"
+  ANS='n
+'
+  run_preview review "$R"
+  assert_contains "$OUT" "note: the work tree is dirty; only committed content is reviewed" \
+    "the preview says that uncommitted changes are not reviewed"
+  vgit "$R" checkout -q f
+  run_preview review "$R"
+  assert_missing "$OUT" "work tree is dirty" "and says nothing over a clean work tree"
+
+  # A missing object, which git fetches from a promisor remote, by the
+  # program its config names.
+  vcrepo promisor
+  marker_prog "$VC/promisor.prog"
+  mv "$(loose "$(vgit "$R" rev-parse HEAD:f)")" "$VC/promisor.object"
+  vgit "$R" config remote.o.url "file://$R"
+  vgit "$R" config remote.o.promisor true
+  vgit "$R" config remote.o.uploadpack "$VC/promisor.prog"
+  vgit "$R" config extensions.partialClone o
+  vgit "$R" config core.repositoryFormatVersion 1
+  vgit "$R" diff "$V_A" "$V_B" >/dev/null 2>&1 || true
+  assert_file "$VC_MARK" "CONTROL: a missing object starts the program a promisor remote names"
+  mv "$VC_MARK" "$VC_MARK.promisor"
+  RC=0; repo="$R" "$LIVE_PROBE" sgit_diff "$V_A" "$V_B" >/dev/null 2>&1 || RC=$?
+  assert_absent "$VC_MARK" "sgit starts none, whichever repository it reads"
+  ANS='
+y
+'
+  review_in "$R"
+  assert_exit "$RC" 1 "a review with an object missing is refused"
+  assert_absent "$VC_MARK" "and starts no program"
+  assert_eq "$(pin_of "$R")" "$V_A" "the pin is unchanged"
+
+  # --- signed tags ----------------------------------------------------------
+  # Two keys, one of them allowed. The repository's config names a program
+  # that finds every signature good.
+  if command -v ssh-keygen >/dev/null 2>&1; then
+    vcrepo signed
+    for k in allowed stranger; do ssh-keygen -q -t ed25519 -N '' -C "$k" -f "$VC/$k.key"; done
+    vsign() { # key git-args...
+      local k="$1"; shift
+      env -i PATH="$STUB_PATH" HOME=/var/empty TMPDIR="$FIX" GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null \
+        git -C "$R" -c user.name=harness -c user.email=harness@example.invalid -c core.hooksPath=/dev/null \
+        -c gpg.format=ssh -c gpg.ssh.program=ssh-keygen -c user.signingkey="$VC/$k.key.pub" "$@"
+    }
+    vsign allowed tag -s -m good good "$V_B"
+    vsign stranger tag -s -m bad bad "$V_B"
+    V_SIGNERS="$PINNED_ROOT/$USERNAME/policy/allowed_signers"
+    [ ! -e "$V_SIGNERS" ] || mv "$V_SIGNERS" "$V_SIGNERS.before-s32"
+    mkdir -p "$(dirname "$V_SIGNERS")"
+    printf 'alice@example.invalid %s\n' "$(cat "$VC/allowed.key.pub")" > "$V_SIGNERS"
+    chmod 640 "$V_SIGNERS"
+    marker_prog "$VC/sig.prog" 'case "$2" in
+  find-principals) echo alice@example.invalid ;;
+  verify) echo "Good \"git\" signature for alice@example.invalid with ED25519 key SHA256:x" ;;
+esac'
+    vgit "$R" config gpg.ssh.program "$VC/sig.prog"
+    RC=0; repo="$R" "$LIVE_PROBE" eval "workdir='$VC/sig-work'; mkdir '$VC/sig-work'; sgit -c gpg.ssh.allowedSignersFile='$V_SIGNERS' verify-tag bad" >/dev/null 2>&1 || RC=$?
+    assert_exit "$RC" 0 "CONTROL: read in place, the program the repository names finds a stranger's signature good"
+    assert_file "$VC_MARK" "CONTROL: and it is that program which ran"
+    mv "$VC_MARK" "$VC_MARK.sig"
+    ANS='y
+'
+    review_in "$R" --signed-tag bad
+    assert_exit "$RC" 1 "a tag signed by a stranger is refused"
+    assert_contains "$OUT" "signature verification failed, pin unchanged: bad" "by the signature check"
+    assert_eq "$(pin_of "$R")" "$V_A" "the pin is unchanged"
+    assert_absent "$VC_MARK" "the program the repository names never runs"
+    review_in "$R" --signed-tag good
+    assert_exit "$RC" 0 "a tag signed by an allowed key is approved"
+    assert_contains "$OUT" "✓ signature verified: good" "the verdict names the tag"
+    assert_eq "$(pin_of "$R")" "$V_B" "and the pin is the commit it names"
+    assert_eq "$(cat "$(slot_of "$R")/release")" good "the tag is the declared release"
+    review_in "$R" --signed-tag 'a:b'
+    assert_exit "$RC" 1 "a signed tag's name that would split a refspec is refused"
+    assert_contains "$OUT" "invalid tag name: a:b" "as an invalid name"
+    review_in "$R" --signed-tag nosuch
+    assert_exit "$RC" 1 "a signed tag that does not exist is refused"
+    assert_contains "$OUT" "couldn't find remote ref refs/tags/nosuch" "in git's words"
+    assert_missing "$OUT" "fsck" "with no advice about damaged objects"
+
+    # log.showSignature prints git's verdict among the log's own lines.
+    printf 'three\n' > "$R/f"
+    vsign allowed commit -q -S -am "signed subject"
+    V_C="$(vgit "$R" rev-parse HEAD)"
+    vgit "$R" config gpg.ssh.allowedSignersFile "$V_SIGNERS"
+    vgit "$R" config log.showSignature true
+    assert_eq "$(TMPDIR="$FIX" vgit "$R" log -1 --format=%s HEAD 2>/dev/null | wc -l | tr -d ' ')" 2 \
+      "CONTROL: log.showSignature adds a line to a commit's subject"
+    [ ! -e "$VC_MARK" ] || mv "$VC_MARK" "$VC_MARK.log"
+    ANS=""
+    run_pinned status "$R"
+    assert_line "$OUT" "git HEAD:   $V_C  signed subject" "status shows the subject alone"
+    assert_absent "$VC_MARK" "and starts no program"
+    mv "$V_SIGNERS" "$V_SIGNERS.s32"
+    [ ! -e "$V_SIGNERS.before-s32" ] || mv "$V_SIGNERS.before-s32" "$V_SIGNERS"
+  else
+    skip "S32 signed tags" "no ssh-keygen"
+  fi
+
+  # --- what the copy must still be able to read -----------------------------
+  # git decodes %XX in a file:// URL: "a%41" must not become "aA".
+  vcrepo 'a%41 b'
+  V_PCT="$R"
+  vcrepo 'aA b'
+  printf 'decoy\n' > "$R/f"; vgit "$R" commit -q -am decoy
+  ANS='
+y
+'
+  review_in "$V_PCT"
+  assert_exit "$RC" 0 "a path with a percent sign is reviewed"
+  assert_eq "$(pin_of "$V_PCT")" "$(vgit "$V_PCT" rev-parse HEAD)" "from that very directory"
+  assert_missing "$OUT" "decoy" "not the one its decoded name spells"
+  vcrepo sha256 --object-format=sha256
+  review_in "$R"
+  assert_exit "$RC" 0 "a SHA-256 repository is reviewed"
+  assert_line "$OUT" "+two" "with its diff"
+  assert_eq "${#V_B}:$(pin_of "$R")" "64:$V_B" "and its 64-digit rev recorded"
+  vcrepo main-tree
+  vgit "$R" worktree add -q -b side "$VC/linked" HEAD~1
+  R="$VC/linked"
+  printf 'linked\n' > "$R/f"; vgit "$R" commit -q -am linked
+  seed_rev "$R" "$V_A"
+  review_in "$R"
+  assert_exit "$RC" 0 "a linked work tree is reviewed"
+  assert_line "$OUT" "+linked" "at its own HEAD, not the main work tree's"
+
+  # --- what it cannot copy it refuses ---------------------------------------
+  vcrepo shallow
+  vgit "$R" rev-parse HEAD > "$R/.git/shallow"
+  review_in "$R"
+  assert_exit "$RC" 1 "a shallow clone is refused"
+  assert_contains "$OUT" "git fetch --unshallow" "with the command that completes it"
+  assert_eq "$(pin_of "$R")" "$V_A" "the pin is unchanged"
+  # An object whose id is right and whose content git's checker rejects.
+  vcrepo malformed
+  V_BAD="$(printf 'tree %s\nparent %s\nauthor x 1 +0000\ncommitter x <x> 1 +0000\n\nbad\n' \
+    "$(vgit "$R" rev-parse 'HEAD^{tree}')" "$V_B" | vgit "$R" hash-object -t commit -w --stdin --literally)"
+  vgit "$R" update-ref refs/heads/main "$V_BAD"
+  review_in "$R"
+  assert_exit "$RC" 1 "a commit git's checker rejects is refused"
+  assert_contains "$OUT" "missing email" "in git's words"
+  assert_eq "$(pin_of "$R")" "$V_A" "the pin is unchanged"
+  vcrepo gone-pin
+  seed_rev "$R" 1234567890abcdef1234567890abcdef12345678
+  review_in "$R"
+  assert_exit "$RC" 1 "a pinned rev the repository no longer holds refuses the review"
+  assert_contains "$OUT" "note: this repository does not hand over the pinned rev" "a note says why"
+  assert_contains "$OUT" "the candidate has diverged from the pin" "and the move counts as diverged"
+  assert_copy_gone "nothing is left in the work directory after any of these"
+
+  # --- the choice itself ----------------------------------------------------
+  # sgit reads nothing until a verb has said which repository it wants.
+  RC=0; repo="$R" "$PROBE" sgit rev-parse HEAD >"$OUT" 2>"$ERRF" || RC=$?
+  assert_exit "$RC" 1 "a git read before a repository is chosen stops the run"
+  assert_contains "$ERRF" "a git read before its repository was chosen" "as an internal error"
+fi
 
 # ---------------------------------------------------------------------------
 printf '1..%d\n' "$TESTS"
