@@ -7090,13 +7090,14 @@ y
 fi
 
 # ---------------------------------------------------------------------------
-say "S33: the temporary directory is removed"
+say "S33: the temporary directory is removed, and a failure to make it says so"
 # ---------------------------------------------------------------------------
 # REGRESSION cases. status and list verify each file in a ( ) subshell, and
 # list --format json --stale walks the slots in a pipeline stage; neither
 # runs the EXIT trap that removes the workdir, so each left one pinned.*
-# directory in TMPDIR per file it verified. Each case gets its own empty
-# TMPDIR to count in.
+# directory in TMPDIR per file it verified. And a temp directory that could
+# not be made was reported as "cannot read: <the file>", a file that was
+# never opened. Each case gets its own empty TMPDIR to count in.
 mkdir -p "$SUB/w"
 printf 'workdir one\n' > "$SUB/w/one.txt"
 printf 'workdir two\n' > "$SUB/w/two.txt"
@@ -7130,6 +7131,40 @@ fresh_tmpdir
 TMPDIR="$WTMP" run_pinned verify "$SUB/w/one.txt"
 assert_exit "$RC" 0 "verify exits 0"
 assert_eq "$(left_in "$WTMP")" 0 "verify leaves no pinned.* directory in TMPDIR"
+
+# A TMPDIR nothing can be made in. Each verb that reads through the workdir
+# names the directory it could not make, with the TMPDIR value last, and
+# exits 1; none blames the file.
+RO_TMP="$FIX/ro-tmp"
+mkdir -p "$RO_TMP"
+chmod 500 "$RO_TMP"
+TMP_MSG="✗ error: cannot create a temporary directory in TMPDIR: $RO_TMP"
+TMPDIR="$RO_TMP" run_pinned verify "$SUB/w/one.txt"
+assert_exit "$RC" 1 "verify with an unwritable TMPDIR exits 1"
+assert_contains "$OUT" "$TMP_MSG" "and says the temporary directory could not be made, TMPDIR last"
+assert_missing "$OUT" "cannot read" "and does not call the file unreadable"
+TMPDIR="$RO_TMP/" run_pinned verify "$SUB/w/one.txt"
+assert_contains "$OUT" "$TMP_MSG" "a TMPDIR with a trailing slash is named without it"
+TMPDIR="$RO_TMP" run_pinned status "$SUB/w/one.txt"
+assert_exit "$RC" 1 "status with an unwritable TMPDIR exits 1"
+assert_contains "$OUT" "$TMP_MSG" "and says what failed"
+assert_missing "$OUT" "verify error" "and reports no verify state it could not compute"
+TMPDIR="$RO_TMP" run_pinned list --under "$SUB/w"
+assert_exit "$RC" 1 "list with an unwritable TMPDIR exits 1"
+assert_contains "$OUT" "$TMP_MSG" "and says what failed"
+assert_missing "$OUT" "current" "and lists no state it could not compute"
+TMPDIR="$RO_TMP" run_pinned diff "$SUB/w/one.txt" "$SUB/w/two.txt"
+assert_exit "$RC" 1 "diff with an unwritable TMPDIR exits 1"
+assert_contains "$OUT" "$TMP_MSG" "and says what failed, though it reads each file with stderr closed"
+assert_missing "$OUT" "cannot read" "and does not call either file unreadable"
+if [ "$GIT_OK" -eq 1 ]; then
+  vcrepo no-workdir
+  TMPDIR="$RO_TMP" run_pinned review "$R"
+  assert_exit "$RC" 1 "review with an unwritable TMPDIR exits 1"
+  assert_contains "$OUT" "$TMP_MSG" "and says what failed, before it copies the repository"
+  assert_eq "$(pin_of "$R")" "$V_A" "the pin is unchanged"
+fi
+chmod 700 "$RO_TMP"
 
 # ---------------------------------------------------------------------------
 printf '1..%d\n' "$TESTS"

@@ -3565,8 +3565,22 @@ trap cleanup_workdir EXIT
 # first, in the main shell, and the subshell reuses that workdir. An exec
 # skips the trap too; the exec sudo hand-offs run in the top-level
 # dispatch, which calls no workdir user before it execs.
+# A failure exits with what failed, never "cannot read" for a file that
+# was never opened: under a caller's `||` (set -e off) an empty workdir
+# would otherwise send the copies to /frozen.N and /diff.N.
 ensure_workdir() {
-  [ -n "$workdir" ] || workdir="$(pinned_mktemp -d)"
+  local base="${TMPDIR:-}"
+  [ -z "$workdir" ] || return 0
+  workdir="$(pinned_mktemp -d)" && return 0
+  workdir=""
+  # The same test pinned_mktemp makes: root, or no TMPDIR, is /tmp.
+  base="${base%/}"
+  if [ -n "$base" ] && [ "$EUID" -ne 0 ]; then
+    error "cannot create a temporary directory in TMPDIR: " "$base"
+  else
+    error "cannot create a temporary directory in: " /tmp
+  fi
+  exit 1
 }
 freeze_file() {
   ensure_workdir
@@ -9440,6 +9454,8 @@ do_diff() {
     [ -f "$p" ] || { refused "not a regular file: " "$p"; exit 1; }
     [ -r "$p" ] || { refused "cannot read: " "$p"; exit 1; }
   done
+  # Outside the 2>/dev/null below, so a temp-directory failure says so.
+  ensure_workdir
   freeze_file "$old" 2>/dev/null || { refused "cannot read: " "$old"; exit 1; }
   old_fro="$FROZEN_COPY"
   freeze_file "$new" 2>/dev/null || { refused "cannot read: " "$new"; exit 1; }
